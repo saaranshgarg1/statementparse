@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>StatementParse — Bank Statement PDF → Excel</title>
+<style>
+  :root {
+    --bg: #f5f6f8;
+    --surface: #ffffff;
+    --border: #dde1e7;
+    --text: #1c2430;
+    --muted: #68727f;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --ok: #16a34a;
+    --err: #dc2626;
+    --warn: #d97706;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.5;
+  }
+  .container { max-width: 1000px; margin: 0 auto; padding: 24px 16px 64px; }
+
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 0 22px;
+  }
+  header h1 { font-size: 22px; font-weight: 700; }
+  header h1 span { color: var(--accent); }
+  header .sub { color: var(--muted); font-size: 13px; }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 20px; margin-bottom: 18px;
+  }
+  .card h2 { font-size: 15px; margin-bottom: 12px; }
+
+  button {
+    background: var(--accent); color: #fff; border: none; border-radius: 7px;
+    padding: 10px 18px; font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+  button:hover:not(:disabled) { background: var(--accent-hover); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.secondary {
+    background: #eef1f5; color: var(--text); border: 1px solid var(--border);
+  }
+  button.secondary:hover:not(:disabled) { background: #e2e7ee; }
+
+  /* ── upload ── */
+  .dropzone {
+    border: 2px dashed var(--border); border-radius: 10px;
+    padding: 36px 20px; text-align: center; color: var(--muted);
+    cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .dropzone.drag { border-color: var(--accent); background: #f0f5ff; }
+  .dropzone .big { font-size: 15px; color: var(--text); font-weight: 600; margin-bottom: 4px; }
+  .dropzone .small { font-size: 13px; }
+  .filelist { margin-top: 10px; font-size: 13px; color: var(--text); }
+  .filelist div { padding: 3px 0; }
+  .filelist .x { color: var(--err); cursor: pointer; margin-left: 8px; font-weight: 700; }
+
+  .upload-controls { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 16px; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; font-weight: 600; color: var(--muted); }
+  .field input[type=password], .field input[type=text] {
+    border: 1px solid var(--border); border-radius: 7px; padding: 9px 10px; font-size: 14px;
+    min-width: 220px;
+  }
+  .modes { display: flex; gap: 0; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+  .modes label {
+    padding: 9px 14px; font-size: 13px; cursor: pointer; background: #fff; color: var(--muted);
+    display: flex; gap: 6px; align-items: center;
+  }
+  .modes input { accent-color: var(--accent); }
+  .modes label.active { background: #f0f5ff; color: var(--accent); font-weight: 600; }
+
+  .banner {
+    border-radius: 8px; padding: 10px 14px; font-size: 13px; margin-bottom: 12px;
+    display: none;
+  }
+  .banner.err { background: #fef2f2; color: var(--err); border: 1px solid #fecaca; }
+  .banner.ok { background: #f0fdf4; color: var(--ok); border: 1px solid #bbf7d0; }
+
+  /* ── settings ── */
+  .settings-body { display: none; }
+  .settings-open .settings-body { display: block; }
+  .settings-row { display: flex; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
+  .settings-hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .settings-hint a { color: var(--accent); }
+
+  /* ── job / file cards ── */
+  .filecard { border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; background: var(--surface); }
+  .filecard .head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .filecard .name { font-weight: 600; font-size: 14px; word-break: break-all; }
+  .filecard .meta { font-size: 12px; color: var(--muted); }
+  .status-pill {
+    font-size: 11px; font-weight: 700; padding: 3px 10px; border-radius: 99px;
+    text-transform: uppercase; letter-spacing: .4px;
+  }
+  .status-pill.pending { background: #eef1f5; color: var(--muted); }
+  .status-pill.running { background: #eff6ff; color: var(--accent); }
+  .status-pill.done { background: #f0fdf4; color: var(--ok); }
+  .status-pill.error { background: #fef2f2; color: var(--err); }
+  .spinner {
+    width: 13px; height: 13px; border: 2px solid #c7d6f5; border-top-color: var(--accent);
+    border-radius: 50%; display: inline-block; animation: spin .8s linear infinite;
+    vertical-align: -2px; margin-right: 6px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .logbox {
+    background: #0f172a; color: #cbd5e1; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px; border-radius: 8px; padding: 10px 12px; margin-top: 10px;
+    max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-all;
+    display: none;
+  }
+  .logbox .warn { color: #fbbf24; }
+  .logbox .error { color: #f87171; }
+
+  .fileerr { color: var(--err); font-size: 13px; margin-top: 8px; }
+
+  .preview-wrap { margin-top: 12px; overflow: auto; max-height: 420px; border: 1px solid var(--border); border-radius: 8px; }
+  table.preview { border-collapse: collapse; font-size: 12px; width: max-content; min-width: 100%; }
+  table.preview th, table.preview td {
+    border: 1px solid var(--border); padding: 5px 9px; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis;
+  }
+  table.preview th { background: #f1f4f8; position: sticky; top: 0; font-weight: 600; }
+
+  .actions { display: flex; gap: 10px; margin-top: 12px; }
+
+  footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 28px; }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <header>
+    <div>
+      <h1>Statement<span>Parse</span></h1>
+      <div class="sub">Bank statement PDF → clean Excel. Runs entirely on your machine.</div>
+    </div>
+    <button class="secondary" id="btn-settings">⚙ Settings</button>
+  </header>
+
+  <!-- ══ settings ══ -->
+  <div class="card" id="settings-card">
+    <h2>Settings</h2>
+    <div class="settings-body">
+      <div class="banner err" id="settings-msg"></div>
+      <div class="settings-row">
+        <div class="field">
+          <label for="api-key">Google AI Studio API key</label>
+          <input type="password" id="api-key" placeholder="Paste API key…" autocomplete="off">
+        </div>
+        <button class="secondary" id="btn-clear-key">Remove key</button>
+        <button id="btn-save-key">Save key</button>
+      </div>
+      <div class="settings-hint">
+        Needed for stubborn tables (Fast mode) and always in Thorough mode.
+        Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>.
+        Stored only on this computer. <span id="key-status"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══ upload ══ -->
+  <div class="card">
+    <h2>Upload statements</h2>
+    <div class="banner err" id="upload-msg"></div>
+    <div class="dropzone" id="dropzone">
+      <div class="big">Drop PDF files here, or click to browse</div>
+      <div class="small">Bank statements — scanned or digital, one or many</div>
+      <input type="file" id="file-input" accept=".pdf,application/pdf" multiple hidden>
+    </div>
+    <div class="filelist" id="filelist"></div>
+
+    <div class="upload-controls">
+      <div class="field">
+        <label>PDF password (if protected)</label>
+        <input type="password" id="pdf-password" placeholder="Optional" autocomplete="off">
+      </div>
+      <div class="field">
+        <label>Processing mode</label>
+        <div class="modes" id="modes">
+          <label data-mode="fast"><input type="radio" name="mode" value="fast" checked> Fast — smart rules first, AI only if needed</label>
+          <label data-mode="thorough"><input type="radio" name="mode" value="thorough"> Thorough — AI on every table</label>
+        </div>
+      </div>
+      <button id="btn-extract" disabled>Extract → Excel</button>
+    </div>
+  </div>
+
+  <!-- ══ results ══ -->
+  <div id="job-area"></div>
+
+  <footer>Processed locally by Docling · AI post-processing via Google AI Studio</footer>
+</div>
+
+<script>
+"use strict";
+
+const $ = (sel) => document.querySelector(sel);
+
+let selectedFiles = [];
+let pollTimer = null;
+let logCursor = 0;
+
+/* ── settings ─────────────────────────────────────────── */
+
+async function loadSettings() {
+  try {
+    const r = await fetch("/api/settings");
+    const s = await r.json();
+    $("#key-status").textContent = s.api_key_set
+      ? `Current key: ${s.api_key_masked}` : "No key saved yet.";
+  } catch (e) { /* server not ready */ }
+}
+
+$("#btn-settings").addEventListener("click", () => {
+  $("#settings-card").classList.toggle("settings-open");
+});
+
+async function saveKey(clear) {
+  const msg = $("#settings-msg");
+  msg.style.display = "none";
+  const fd = new FormData();
+  if (clear) {
+    fd.append("api_key", "");
+    fd.append("clear", "1");
+  } else {
+    const v = $("#api-key").value.trim();
+    if (!v) { showBanner(msg, "Paste a key first.", "err"); return; }
+    fd.append("api_key", v);
+  }
+  try {
+    const r = await fetch("/api/settings", { method: "POST", body: fd });
+    const s = await r.json();
+    $("#api-key").value = "";
+    $("#key-status").textContent = s.api_key_set
+      ? `Saved. Current key: ${s.api_key_masked}` : "No key saved.";
+    if (!clear) showBanner(msg, "API key saved.", "ok");
+  } catch (e) {
+    showBanner(msg, "Could not save: " + e.message, "err");
+  }
+}
+
+$("#btn-save-key").addEventListener("click", () => saveKey(false));
+$("#btn-clear-key").addEventListener("click", () => saveKey(true));
+
+function showBanner(el, text, kind) {
+  el.textContent = text;
+  el.className = "banner " + kind;
+  el.style.display = "block";
+  if (kind === "ok") setTimeout(() => { el.style.display = "none"; }, 3000);
+}
+
+/* ── upload / file selection ──────────────────────────── */
+
+const dropzone = $("#dropzone");
+const fileInput = $("#file-input");
+
+dropzone.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => addFiles(fileInput.files));
+["dragenter", "dragover"].forEach(ev =>
+  dropzone.addEventListener(ev, e => { e.preventDefault(); dropzone.classList.add("drag"); }));
+["dragleave", "drop"].forEach(ev =>
+  dropzone.addEventListener(ev, e => { e.preventDefault(); dropzone.classList.remove("drag"); }));
+dropzone.addEventListener("drop", e => addFiles(e.dataTransfer.files));
+
+function addFiles(list) {
+  for (const f of list) {
+    if (!f.name.toLowerCase().endsWith(".pdf")) continue;
+    if (!selectedFiles.some(x => x.name === f.name && x.size === f.size))
+      selectedFiles.push(f);
+  }
+  renderFileList();
+}
+
+function renderFileList() {
+  const el = $("#filelist");
+  el.innerHTML = "";
+  selectedFiles.forEach((f, i) => {
+    const row = document.createElement("div");
+    const size = (f.size / 1024 / 1024).toFixed(1);
+    row.innerHTML = `📄 ${f.name} <span style="color:var(--muted)">(${size} MB)</span><span class="x" title="remove">×</span>`;
+    row.querySelector(".x").addEventListener("click", () => {
+      selectedFiles.splice(i, 1); renderFileList();
+    });
+    el.appendChild(row);
+  });
+  $("#btn-extract").disabled = selectedFiles.length === 0;
+}
+
+/* mode toggle highlight */
+document.querySelectorAll("#modes label").forEach(l => {
+  l.querySelector("input").addEventListener("change", () => paintModes());
+});
+function paintModes() {
+  document.querySelectorAll("#modes label").forEach(l => {
+    l.classList.toggle("active", l.querySelector("input").checked);
+  });
+}
+paintModes();
+
+/* ── job submission & polling ─────────────────────────── */
+
+$("#btn-extract").addEventListener("click", async () => {
+  const msg = $("#upload-msg");
+  msg.style.display = "none";
+
+  const mode = document.querySelector('input[name=mode]:checked').value;
+  const fd = new FormData();
+  selectedFiles.forEach(f => fd.append("files", f));
+  fd.append("password", $("#pdf-password").value);
+  fd.append("mode", mode);
+
+  $("#btn-extract").disabled = true;
+  try {
+    const r = await fetch("/api/jobs", { method: "POST", body: fd });
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}));
+      throw new Error(err.detail || `Upload failed (${r.status})`);
+    }
+    const { job_id } = await r.json();
+    startPolling(job_id);
+    selectedFiles = [];
+    renderFileList();
+    $("#pdf-password").value = "";
+  } catch (e) {
+    showBanner(msg, e.message, "err");
+  } finally {
+    $("#btn-extract").disabled = selectedFiles.length === 0;
+  }
+});
+
+function startPolling(jobId) {
+  logCursor = 0;
+  const area = $("#job-area");
+  const card = document.createElement("div");
+  card.className = "card";
+  card.innerHTML = `<h2>Extraction job</h2>
+    <div class="job-files"></div>
+    <div class="logbox" id="logbox"></div>`;
+  area.prepend(card);
+
+  pollTimer = setInterval(async () => {
+    try {
+      const r = await fetch(`/api/jobs/${jobId}?since=${logCursor}`);
+      if (!r.ok) throw new Error("job fetch failed");
+      const job = await r.json();
+      renderFiles(card.querySelector(".job-files"), job, jobId);
+      appendLog(card.querySelector("#logbox"), job.log);
+      logCursor += job.log.length;
+      if (job.status === "done" || job.status === "error") {
+        clearInterval(pollTimer);
+        $("#btn-extract").disabled = selectedFiles.length === 0;
+        if (job.status === "error") appendLogLine(card.querySelector("#logbox"),
+          { level: "error", msg: "JOB FAILED: " + (job.error || "unknown error") });
+      }
+    } catch (e) { /* transient poll failure — keep trying */ }
+  }, 1000);
+}
+
+function renderFiles(container, job, jobId) {
+  container.innerHTML = "";
+  job.files.forEach((f, idx) => {
+    const div = document.createElement("div");
+    div.className = "filecard";
+    const running = f.status === "running";
+    const spin = running ? '<span class="spinner"></span>' : "";
+    const meta = [];
+    if (f.table_count) meta.push(`${f.table_count} tables`);
+    if (f.row_count) meta.push(`${f.row_count} rows`);
+    const actions = [];
+    if (f.has_xlsx)
+      actions.push(`<button class="secondary" onclick="downloadResult('${jobId}', ${idx})">⬇ Download Excel</button>`);
+    if (f.has_xlsx)
+      actions.push(`<button class="secondary" onclick="togglePreview(this, '${jobId}', ${idx})">Preview</button>`);
+    div.innerHTML = `
+      <div class="head">
+        <div>
+          <div class="name">${spin}${esc(f.filename)}</div>
+          <div class="meta">${meta.join(" · ")}</div>
+        </div>
+        <span class="status-pill ${f.status}">${f.status}</span>
+      </div>
+      ${f.error ? `<div class="fileerr">${esc(f.error)}</div>` : ""}
+      ${actions.length ? `<div class="actions">${actions.join("")}</div>` : ""}
+      <div class="preview-wrap" style="display:none"></div>`;
+    container.appendChild(div);
+  });
+}
+
+function appendLog(box, lines) {
+  const visible = box.style.display !== "none";
+  lines.forEach(l => appendLogLine(box, l));
+  if (!visible && box.childNodes.length) box.style.display = "block";
+}
+function appendLogLine(box, l) {
+  const span = document.createElement("span");
+  span.className = l.level === "error" || l.level === "warn" ? l.level : "";
+  span.textContent = l.msg + "\n";
+  box.appendChild(span);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function togglePreview(btn, jobId, idx) {
+  const wrap = btn.closest(".filecard").querySelector(".preview-wrap");
+  if (wrap.style.display !== "none") { wrap.style.display = "none"; return; }
+  wrap.style.display = "block";
+  if (wrap.dataset.loaded) return;
+  try {
+    const r = await fetch(`/api/jobs/${jobId}/preview/${idx}`);
+    const data = await r.json();
+    const table = document.createElement("table");
+    table.className = "preview";
+    const thead = document.createElement("thead");
+    thead.innerHTML = "<tr>" + data.columns.map(c => `<th>${esc(c)}</th>`).join("") + "</tr>";
+    table.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    data.rows.forEach(row => {
+      const tr = document.createElement("tr");
+      tr.innerHTML = row.map(v => `<td>${esc(v)}</td>`).join("");
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    wrap.dataset.loaded = "1";
+  } catch (e) {
+    wrap.textContent = "Preview unavailable: " + e.message;
+  }
+}
+
+function downloadResult(jobId, idx) {
+  window.location.href = `/api/jobs/${jobId}/download/${idx}`;
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+/* boot */
+loadSettings();
+</script>
+</body>
+</html>

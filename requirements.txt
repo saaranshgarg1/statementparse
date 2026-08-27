@@ -1,0 +1,11 @@
+docling>=2.31.0
+easyocr
+rapidfuzz>=3.0.0
+pandas>=2.0.0
+openpyxl>=3.1.0
+google-genai>=1.0.0
+pikepdf>=8.0.0
+platformdirs>=4.0.0
+fastapi>=0.110.0
+uvicorn>=0.29.0
+python-multipart>=0.0.9
