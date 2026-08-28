@@ -58,9 +58,28 @@ def _install_fake_genai(monkeypatch, raises=None, response_text=""):
             resp = types.SimpleNamespace(text=response_text)
             return resp
 
+    class _Chat:
+        def __init__(self, response_text):
+            self._response_text = response_text
+
+        def send_message(self, prompt, config=None):
+            if raises:
+                err = raises("")
+                if err:
+                    raise err
+            return types.SimpleNamespace(text=self._response_text)
+
+    class _Chats:
+        def __init__(self, response_text):
+            self._response_text = response_text
+
+        def create(self, model):
+            return _Chat(self._response_text)
+
     class _Client:
         def __init__(self, api_key=None, http_options=None):
             self.models = _Models()
+            self.chats = _Chats(response_text)
 
     fake_genai = types.ModuleType("google.genai")
     fake_genai.Client = _Client
@@ -267,9 +286,12 @@ class TestFixTable:
         n = CHUNK_ROWS * 2 + 25
         seen_prompts = []
 
-        class _Models:
-            def generate_content(self, model, contents, config=None):
-                seen_prompts.append(contents)
+        class _Chat:
+            def __init__(self):
+                pass
+
+            def send_message(self, prompt, config=None):
+                seen_prompts.append(prompt)
                 # Echo back CHUNK_ROWS rows per call in the right order
                 start = len(seen_prompts) - 1
                 rows = {"rows": [
@@ -280,18 +302,45 @@ class TestFixTable:
                 ]}
                 return types.SimpleNamespace(text=json.dumps(rows))
 
-        _install_fake_genai(monkeypatch)
-        import sys as _sys
-        client_obj = _sys.modules["google.genai"].Client(api_key="k")
-        client_obj.models = _Models()
+        class _Chats:
+            def create(self, model):
+                return _Chat()
+
+        class _Client:
+            def __init__(self, api_key=None, http_options=None):
+                self.chats = _Chats()
+
+        # Manually install a fake google.genai with custom Chat behavior
+        fake_types = types.ModuleType("google.genai.types")
+        class _Cfg:
+            def __init__(self, **kw):
+                pass
+        fake_types.GenerateContentConfig = _Cfg
+        fake_types.HttpOptions = _Cfg
+        fake_types.HttpRetryOptions = _Cfg
+
+        fake_errors = types.ModuleType("google.genai.errors")
+        fake_errors.APIError = _FakeAPIError
+
+        fake_genai = types.ModuleType("google.genai")
+        fake_genai.Client = _Client
+        fake_genai.types = fake_types
+        fake_genai.errors = fake_errors
+
+        pkg = types.ModuleType("google")
+        pkg.genai = fake_genai
+        monkeypatch.setitem(sys.modules, "google", pkg)
+        monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+        monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+        monkeypatch.setitem(sys.modules, "google.genai.errors", fake_errors)
 
         client, _ = _make_client()
-        client._client = client_obj  # skip lazy init
+        # client._client is None initially; _get_client() will create using our fake
 
         df = pd.DataFrame({"raw": [f"r{i}" for i in range(n)]})
         fixed = client.fix_table(df, CANON, 1)
         assert len(fixed) == n                     # nothing dropped
-        assert len(seen_prompts) == 3              # 40 + 40 + 25
+        assert len(seen_prompts) == 4              # 20 + 20 + 20 + 5
         assert fixed.iloc[-1]["Description"] == f"row {n - 1}"
 
     def test_parse_failure_falls_back_to_padding(self, monkeypatch):

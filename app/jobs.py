@@ -178,6 +178,8 @@ class JobManager:
     def _process_one_file(self, job: Job, path: Path, result: FileResult,
                           mode: str, llm_client: GemmaClient):
         log: LogFn = job.add_log
+        import time
+        file_start = time.time()
 
         # 1. Password handling
         workdir = self.workdir / job.id
@@ -192,8 +194,13 @@ class JobManager:
             path = pdfparse.decrypt_pdf(path, job.password, workdir)
 
         # 2. Docling conversion
-        log(f"{result.filename}: parsing with Docling (OCR enabled)…")
-        document = pdfparse.convert_pdf(path, log=log)
+        # Fast mode: try without OCR first (much faster for digital PDFs)
+        # Thorough mode: always use OCR
+        use_ocr = (mode == "thorough")
+        log(f"{result.filename}: stage 1/4 — Docling conversion (OCR={'on' if use_ocr else 'off'})…")
+        conv_start = time.time()
+        document = pdfparse.convert_pdf(path, use_ocr=use_ocr, log=log)
+        log(f"{result.filename}: Docling done in {time.time() - conv_start:.1f}s")
 
         if not document.tables:
             result.error = "No tables detected in this PDF."
@@ -221,9 +228,7 @@ class JobManager:
         # 4. Canonical schema from the best table
         schema_df = _select_schema_table(document, raw_dfs, log)
         canonical_cols = dedup_columns(extract_canonical_headers(schema_df))
-        log(f"Canonical schema ({len(canonical_cols)} cols): "
-            f"{' | '.join(canonical_cols[:6])}"
-            f"{'…' if len(canonical_cols) > 6 else ''}")
+        log(f"{result.filename}: stage 2/4 — schema extraction ({len(canonical_cols)} columns)")
 
         # 5. Process every table
         force_llm = (mode == "thorough")
@@ -231,7 +236,8 @@ class JobManager:
         last_row_dict: dict | None = None
 
         for i, raw_df in enumerate(raw_dfs):
-            log(f"Processing table {i + 1}/{len(raw_dfs)}…")
+            table_start = time.time()
+            log(f"{result.filename}: stage 3/4 — table {i + 1}/{len(raw_dfs)} ({len(raw_df)} rows, {len(raw_df.columns)} cols)")
             proc = process_table(
                 raw_df=raw_df,
                 canonical_cols=canonical_cols,
@@ -243,12 +249,14 @@ class JobManager:
                 log=log,
             )
             if proc is None:
+                log(f"  → table {i + 1} discarded (non-transactional) in {time.time() - table_start:.1f}s")
                 continue
             if not proc.empty:
                 processed.append(proc)
                 last_valid = proc.dropna(how="all")
                 if not last_valid.empty:
                     last_row_dict = last_valid.iloc[-1].to_dict()
+                log(f"  → table {i + 1}: {len(proc)} rows kept in {time.time() - table_start:.1f}s")
 
         if not processed:
             result.error = "All tables were discarded or empty."
@@ -256,6 +264,8 @@ class JobManager:
             return
 
         # 6. Merge + export
+        log(f"{result.filename}: stage 4/4 — merging {len(processed)} tables + Excel export")
+        merge_start = time.time()
         merged = pd.concat(processed, ignore_index=True)
         merged.dropna(how="all", inplace=True)
         merged.reset_index(drop=True, inplace=True)
@@ -267,8 +277,8 @@ class JobManager:
         result.row_count = len(merged)
         result.columns = [str(c) for c in merged.columns]
         result.xlsx_path = out_file
-        log(f"✓ {result.filename}: {len(merged)} rows × "
-            f"{len(canonical_cols)} cols → {out_file.name}")
+        total_time = time.time() - file_start
+        log(f"✓ {result.filename}: {len(merged)} rows × {len(canonical_cols)} cols in {total_time:.1f}s total → {out_file.name}")
 
     # ── preview ────────────────────────────────────────────────
 

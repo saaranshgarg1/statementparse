@@ -1,7 +1,7 @@
 """PDF ingestion: password decryption + Docling converter factory.
 
-The converter runs the standard Docling pipeline with OCR enabled (CPU
-EasyOCR) so scanned statements work out of the box on consumer hardware.
+The converter runs the standard Docling pipeline with OCR optionally enabled
+(fast mode skips OCR for speed; thorough mode uses CPU EasyOCR).
 The converter is cached module-level because model loading is expensive.
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
+from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import (
     EasyOcrOptions,
@@ -21,7 +22,7 @@ from docling.document_converter import DocumentConverter, PdfFormatOption
 # Watchdog: pathological PDFs must not hang a job forever.
 DOCUMENT_TIMEOUT_SECONDS = 300
 
-_converter: DocumentConverter | None = None
+_converter_cache: dict[str, DocumentConverter] = {}
 _converter_lock = threading.Lock()
 
 
@@ -29,25 +30,33 @@ class PDFPasswordError(Exception):
     """Raised when a PDF is encrypted and the provided password fails."""
 
 
-def make_converter() -> DocumentConverter:
-    """Build (once) the Docling converter: OCR on, table structure on, CPU."""
-    global _converter
+def make_converter(use_ocr: bool = True) -> DocumentConverter:
+    """Build (once) the Docling converter.
+
+    Args:
+        use_ocr: If True, enables OCR (for scanned statements). If False,
+                 skips OCR for ~3-5x speedup on digital PDFs.
+    """
+    cache_key = f"ocr_{use_ocr}"
+    global _converter_cache
     with _converter_lock:
-        if _converter is None:
+        if cache_key not in _converter_cache:
             opts = PdfPipelineOptions()
-            opts.do_ocr = True                       # scanned statements
+            opts.do_ocr = use_ocr
             opts.do_table_structure = True
             opts.table_structure_options = TableStructureOptions(
                 do_cell_matching=True
             )
-            opts.ocr_options = EasyOcrOptions(lang=["en"], use_gpu=False)
+            if use_ocr:
+                opts.ocr_options = EasyOcrOptions(lang=["en"], use_gpu=False)
+                opts.accelerator_options = AcceleratorOptions(device=AcceleratorDevice.CPU)
             opts.document_timeout = DOCUMENT_TIMEOUT_SECONDS
-            _converter = DocumentConverter(
+            _converter_cache[cache_key] = DocumentConverter(
                 format_options={
                     InputFormat.PDF: PdfFormatOption(pipeline_options=opts)
                 }
             )
-    return _converter
+    return _converter_cache[cache_key]
 
 
 def is_encrypted(path: Path) -> bool:
@@ -89,8 +98,15 @@ def open_for_docling(path: Path, password: str | None, workdir: Path) -> Path:
     return path
 
 
-def convert_pdf(path: Path, log=print):
-    """Run Docling conversion; returns the DoclingDocument."""
-    converter = make_converter()
+def convert_pdf(path: Path, use_ocr: bool = True, log=print):
+    """Run Docling conversion; returns the DoclingDocument.
+
+    Args:
+        path: Path to the PDF file.
+        use_ocr: If True, runs OCR pipeline (for scanned PDFs).
+                 If False, skips OCR for speed on digital PDFs.
+        log: Optional logging callback.
+    """
+    converter = make_converter(use_ocr=use_ocr)
     result = converter.convert(str(path))
     return result.document

@@ -27,7 +27,7 @@ def to_xlsx(df: pd.DataFrame, out_path: Path | str) -> Path:
         # Column widths from max content length, capped at 45
         for col_idx, col in enumerate(df.columns, start=1):
             header_len = len(str(col))
-            sample = df[col].astype(str).head(200)
+            sample = df[col].fillna("").astype(str).head(200)
             width = max([header_len] + [len(v) for v in sample]) if len(sample) else header_len
             ws.column_dimensions[get_column_letter(col_idx)].width = min(max(width + 2, 8), 45)
 

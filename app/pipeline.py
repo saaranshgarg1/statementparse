@@ -398,6 +398,7 @@ def process_table(
         if llm_client is None:
             log(f"Table {table_idx}: LLM unavailable — padding to schema.")
             return pad_to_schema(df, canonical_cols)
+        log(f"Table {table_idx}: thorough mode → LLM ({len(df)} rows)")
         return llm_client.fix_table(df, canonical_cols, table_idx, last_compiled_row, log)
 
     # Deterministic alignment first
@@ -411,7 +412,7 @@ def process_table(
         log(f"Table {table_idx}: alignment failed and no API key set — "
             f"keeping best-effort column order.", level="warn")
         return pad_to_schema(_positional_best_effort(df, canonical_cols), canonical_cols)
-    log(f"Table {table_idx}: alignment failed → LLM.")
+    log(f"Table {table_idx}: deterministic alignment failed → LLM fallback ({len(df)} rows)")
     return llm_client.fix_table(df, canonical_cols, table_idx, last_compiled_row, log)
 
 

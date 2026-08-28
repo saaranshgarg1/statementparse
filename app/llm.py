@@ -26,7 +26,7 @@ from .pipeline import LogFn, pad_to_schema, dedup_columns
 
 MODELS = ["gemma-4-31b-it", "gemma-4-26b-a4b-it"]
 
-CHUNK_ROWS = 40          # rows per LLM request
+CHUNK_ROWS = 20          # rows per LLM request (reduced from 40 to lower token load)
 MAX_TRANSIENT_RETRIES = 3
 MAX_SERVER_RETRIES = 3
 TRANSIENT_RETRY_DELAY_MAX = 60.0   # seconds; above this treat 429 as exhausted
@@ -138,11 +138,9 @@ class GemmaClient:
 
         while True:
             try:
-                response = client.models.generate_content(
-                    model=self.current_model,
-                    contents=prompt,
-                    config=config,
-                )
+                # Use Chat API (avoids AFC warning, cleaner for single-turn)
+                chat = client.chats.create(model=self.current_model)
+                response = chat.send_message(prompt, config=config)
                 return (response.text if response and response.text else "").strip()
 
             except genai_errors.APIError as e:
@@ -221,9 +219,12 @@ class GemmaClient:
         fixed_chunks: list[pd.DataFrame] = []
         discarded = True
         last_row = last_compiled_row
+        num_chunks = (len(df) + CHUNK_ROWS - 1) // CHUNK_ROWS
 
         for start in range(0, len(df), CHUNK_ROWS):
             chunk = df.iloc[start:start + CHUNK_ROWS]
+            chunk_num = start // CHUNK_ROWS + 1
+            log(f"[LLM] table {table_idx}: chunk {chunk_num}/{num_chunks} ({len(chunk)} rows) → {self.current_model}")
             fixed = self._fix_chunk(chunk, canonical_cols, table_idx, last_row, log)
             if fixed is None:
                 # First chunk DISCARD → whole table is not transactional
@@ -237,6 +238,7 @@ class GemmaClient:
                 last_valid = fixed.dropna(how="all")
                 if not last_valid.empty:
                     last_row = last_valid.iloc[-1].to_dict()
+                log(f"[LLM] table {table_idx}: chunk {chunk_num}/{num_chunks} → {len(fixed)} rows kept")
 
         if discarded or not fixed_chunks:
             return pd.DataFrame(columns=canonical_cols)
@@ -245,7 +247,7 @@ class GemmaClient:
         # The LLM may emit duplicate column names across chunks
         if len(result.columns) != len(set(result.columns)):
             result.columns = dedup_columns(list(result.columns))
-        log(f"[LLM] ✓ Table {table_idx} → {len(result)} rows.")
+        log(f"[LLM] ✓ Table {table_idx} → {len(result)} rows ({num_chunks} chunks)")
         return result
 
     def _fix_chunk(self, chunk: pd.DataFrame, canonical_cols: list[str],
@@ -296,14 +298,14 @@ class GemmaClient:
 #  Helpers (module-level for testability)
 # ══════════════════════════════════════════════════════════════════
 
-def _df_to_compact_text(df: pd.DataFrame, max_rows: int = 40) -> str:
+def _df_to_compact_text(df: pd.DataFrame, max_rows: int = 20) -> str:
     """Compact pipe-separated text of the table, cells truncated for tokens."""
     rows = df.fillna("").astype(str).values.tolist()
     header = list(df.columns)
-    truncated_header = [h[:30] if isinstance(h, str) else h for h in header]
+    truncated_header = [h[:20] if isinstance(h, str) else h for h in header]
     truncated_rows = []
     for row in rows[:max_rows]:
-        truncated_rows.append([str(v)[:40] if v else "" for v in row])
+        truncated_rows.append([str(v)[:30] if v else "" for v in row])
     lines = [" | ".join(truncated_header)]
     lines += [" | ".join(r) for r in truncated_rows]
     return "\n".join(lines)
@@ -320,7 +322,7 @@ def _extract_json_object(raw: str) -> dict:
 
 
 def _build_prompt(compact: str, schema_str: str, last_row_ctx: str) -> str:
-    return f"""You are a bank statement data extractor. Re-map this table to match schema columns.
+    return f"""Map table to schema columns. Output JSON only.
 
 SCHEMA: {schema_str}
 {last_row_ctx}
@@ -329,10 +331,10 @@ TABLE:
 {compact}
 
 RULES:
-1. Map columns to schema by content (dates, amounts, descriptions, etc)
-2. Split merged cells (e.g., "100 CR" → amount + type)
-3. Skip header-looking rows (all text, no numbers)
-4. If not a transaction table, output: DISCARD
-5. If two rows look like they have been merged accidentally (e.g. "01/01/26 01/01/26"), divide the row smartly; taking care if the numbers add up
-6. Otherwise output ONLY this JSON (no markdown, no explanation):
-{{"rows": [{{"col1": "val1", "col2": "val2"}}, ...]}}"""
+- Map by content (dates, amounts, descriptions)
+- Split merged: "100 CR" → amount + type
+- Skip header rows (no numbers)
+- If not transactions: DISCARD
+- Merge-split duplicated rows smartly
+
+OUTPUT: {{"rows": [{{"col": "val"}}, ...]}}"""
