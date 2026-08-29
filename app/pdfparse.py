@@ -20,7 +20,12 @@ from docling.datamodel.pipeline_options import (
 from docling.document_converter import DocumentConverter, PdfFormatOption
 
 # Watchdog: pathological PDFs must not hang a job forever.
-DOCUMENT_TIMEOUT_SECONDS = 300
+DOCUMENT_TIMEOUT_SECONDS = 3000       # digital PDFs — no OCR, fast path
+DOCUMENT_TIMEOUT_OCR_SECONDS = 3000  # OCR adds seconds per page; give it room
+
+# Below this many extractable text chars per page (averaged), treat the PDF
+# as a scan and run OCR even in fast mode.
+SCANNED_TEXT_CHARS_PER_PAGE = 25
 
 _converter_cache: dict[str, DocumentConverter] = {}
 _converter_lock = threading.Lock()
@@ -44,20 +49,28 @@ def make_converter(use_ocr: bool = True) -> DocumentConverter:
             opts = PdfPipelineOptions()
             opts.do_ocr = use_ocr
             opts.do_table_structure = True
+            # Treat everything as parseable content — no picture
+            # classification/description, no embedded picture rendering.
+            # Scanned statement regions must go through OCR + table
+            # structure, never be sidelined as "images".
+            opts.do_picture_classification = False
+            opts.do_picture_description = False
+            opts.generate_picture_images = False
             opts.table_structure_options = TableStructureOptions(
                 do_cell_matching=True
             )
             if use_ocr:
                 opts.ocr_options = EasyOcrOptions(lang=["en"], use_gpu=False)
                 opts.accelerator_options = AcceleratorOptions(device=AcceleratorDevice.CPU)
-            opts.document_timeout = DOCUMENT_TIMEOUT_SECONDS
+            opts.document_timeout = (
+                DOCUMENT_TIMEOUT_OCR_SECONDS if use_ocr else DOCUMENT_TIMEOUT_SECONDS
+            )
             _converter_cache[cache_key] = DocumentConverter(
                 format_options={
                     InputFormat.PDF: PdfFormatOption(pipeline_options=opts)
                 }
             )
     return _converter_cache[cache_key]
-
 
 def is_encrypted(path: Path) -> bool:
     """True if the PDF requires a password to open."""

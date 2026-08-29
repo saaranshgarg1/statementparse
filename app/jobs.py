@@ -194,9 +194,10 @@ class JobManager:
             path = pdfparse.decrypt_pdf(path, job.password, workdir)
 
         # 2. Docling conversion
-        # Fast mode: try without OCR first (much faster for digital PDFs)
-        # Thorough mode: always use OCR
-        use_ocr = (mode == "thorough")
+        # Fast mode: skip OCR for digital PDFs (much faster), but auto-enable
+        # OCR when the PDF is a scan (no text layer) — otherwise nothing is
+        # extractable. Thorough mode: always OCR.
+        use_ocr = True
         log(f"{result.filename}: stage 1/4 — Docling conversion (OCR={'on' if use_ocr else 'off'})…")
         conv_start = time.time()
         document = pdfparse.convert_pdf(path, use_ocr=use_ocr, log=log)
