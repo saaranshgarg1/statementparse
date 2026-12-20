@@ -29,10 +29,8 @@ jobs:
       - name: Install dependencies
         run: |
           uv venv .venv
+          uv pip install -r requirements-cpu.txt
           uv pip install -r requirements.txt pyinstaller
-
-      - name: Prefetch Docling models
-        run: uv run --no-project docling-tools models download -o models
 
       - name: Build executable
         run: uv run --no-project pyinstaller --noconfirm statementparse.spec

@@ -1,4 +1,4 @@
-"""Unit tests for the deterministic pipeline (no network, no docling)."""
+"""Unit tests for the deterministic pipeline (no network, no paddleocr)."""
 
 import numpy as np
 import pandas as pd
@@ -144,7 +144,7 @@ class TestTableMatchesSchema:
 # ── misc helpers ─────────────────────────────────────────────────
 
 def test_extract_canonical_headers_from_row0():
-    # Docling used a data row as header; real header sits in row 0
+    # Extractor used a data row as header; real header sits in row 0
     df = pd.DataFrame(
         [["Date", "Narration", "Debit", "Credit", "Balance"],
          ["01/01/2024", "x", "1", "2", "3"]],

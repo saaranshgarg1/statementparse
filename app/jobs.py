@@ -1,7 +1,7 @@
 """Background job orchestration.
 
 One job = one batch upload (one or more PDFs). Jobs run sequentially in a
-worker thread (Docling is CPU-heavy). Every interesting event is appended
+worker thread (PaddleOCR-VL is GPU/CPU-heavy). Every interesting event is appended
 to a per-job log; the UI polls for log lines past a cursor.
 """
 
@@ -20,7 +20,7 @@ import pandas as pd
 from . import config as config_mod
 from . import pdfparse
 from .export import to_xlsx
-from .llm import GemmaClient, LLMConfigError, LLMError, LLMExhaustedError
+from .llm import VSLLMClient, LLMConfigError, LLMError, LLMExhaustedError
 from .pipeline import (
     LogFn,
     _clean_raw_df,
@@ -147,11 +147,11 @@ class JobManager:
         api_key = settings["api_key"]
         mode = job.mode or settings["default_mode"]
 
-        llm_client = GemmaClient(api_key, log=job.add_log)
+        llm_client = VSLLMClient(api_key, log=job.add_log)
         if not api_key:
             if mode == "thorough":
                 raise LLMConfigError(
-                    "Thorough mode requires a Google AI Studio API key — "
+                    "Thorough mode requires a VSLLM API key — "
                     "add one in Settings."
                 )
             # Fast mode without a key: deterministic only, warn on fallback need.
@@ -176,7 +176,7 @@ class JobManager:
                 job.add_log(traceback.format_exc(), level="debug")
 
     def _process_one_file(self, job: Job, path: Path, result: FileResult,
-                          mode: str, llm_client: GemmaClient):
+                          mode: str, llm_client: VSLLMClient):
         log: LogFn = job.add_log
         import time
         file_start = time.time()
@@ -193,41 +193,25 @@ class JobManager:
             log(f"{result.filename}: encrypted — decrypting…")
             path = pdfparse.decrypt_pdf(path, job.password, workdir)
 
-        # 2. Docling conversion
-        # Fast mode: skip OCR for digital PDFs (much faster), but auto-enable
-        # OCR when the PDF is a scan (no text layer) — otherwise nothing is
-        # extractable. Thorough mode: always OCR.
-        use_ocr = True
-        log(f"{result.filename}: stage 1/4 — Docling conversion (OCR={'on' if use_ocr else 'off'})…")
+        # 2. PaddleOCR-VL extraction
+        log(f"{result.filename}: stage 1/4 — PaddleOCR-VL extraction…")
         conv_start = time.time()
-        document = pdfparse.convert_pdf(path, use_ocr=use_ocr, log=log)
-        log(f"{result.filename}: Docling done in {time.time() - conv_start:.1f}s")
+        extracted = pdfparse.extract_tables(path, log=log)
+        log(f"{result.filename}: PaddleOCR-VL done in {time.time() - conv_start:.1f}s")
 
-        if not document.tables:
+        if not extracted:
             result.error = "No tables detected in this PDF."
             log(f"{result.filename}: no tables detected.", level="error")
             return
 
-        log(f"{result.filename}: {len(document.tables)} table(s) detected.")
-        result.table_count = len(document.tables)
+        log(f"{result.filename}: {len(extracted)} table(s) detected.")
+        result.table_count = len(extracted)
 
-        # 3. Export raw tables
-        raw_dfs: list[pd.DataFrame] = []
-        for t in document.tables:
-            try:
-                try:
-                    raw_dfs.append(t.export_to_dataframe(doc=document))
-                except TypeError:  # older docling without the doc kwarg
-                    raw_dfs.append(t.export_to_dataframe())
-            except Exception as e:
-                log(f"Warning: could not export a table: {e}", level="warn")
-
-        if not raw_dfs:
-            result.error = "No exportable tables found."
-            return
+        # 3. Collect raw tables
+        raw_dfs: list[pd.DataFrame] = [t.df for t in extracted]
 
         # 4. Canonical schema from the best table
-        schema_df = _select_schema_table(document, raw_dfs, log)
+        schema_df = _select_schema_table(extracted, log)
         canonical_cols = dedup_columns(extract_canonical_headers(schema_df))
         log(f"{result.filename}: stage 2/4 — schema extraction ({len(canonical_cols)} columns)")
 
@@ -298,27 +282,20 @@ class JobManager:
 #  Schema table selection (ported from legacy v3, auto page pick)
 # ══════════════════════════════════════════════════════════════════
 
-def _table_page(table) -> int | None:
-    prov = getattr(table, "prov", None) or []
-    pages = [getattr(p, "page_no", None) for p in prov]
-    pages = [p for p in pages if p is not None]
-    return min(pages) if pages else None
-
-
-def _select_schema_table(document, raw_dfs: list[pd.DataFrame], log: LogFn) -> pd.DataFrame:
+def _select_schema_table(extracted: list[pdfparse.ExtractedTable],
+                         log: LogFn) -> pd.DataFrame:
     """Pick the schema source table: largest table on page 1 if any,
     otherwise the largest table overall."""
     page1: list[tuple[int, pd.DataFrame]] = []
     others: list[tuple[int, pd.DataFrame]] = []
 
-    for table, raw in zip(document.tables, raw_dfs):
+    for table in extracted:
         try:
-            cleaned = _clean_raw_df(raw)
+            cleaned = _clean_raw_df(table.df)
         except Exception:
             continue
         size = cleaned.shape[0] * cleaned.shape[1]
-        page = _table_page(table)
-        if page == 1:
+        if table.page_no == 1:
             page1.append((size, cleaned))
         else:
             others.append((size, cleaned))

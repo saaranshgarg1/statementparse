@@ -1,35 +1,39 @@
-"""Google AI Studio Gemma client for stubborn-table post-processing.
+"""VSLLM (OpenAI-compatible) client for stubborn-table post-processing.
 
-Model chain: gemma-4-31b-it (primary) → gemma-4-26b-a4b-it (fallback).
+Endpoint: https://vsllm.cc/v1
+Model chain: gemini-3.8-flash (primary) -> gemini-3.8-flash-api (fallback).
 Per-request retry policy with sticky model switch on quota exhaustion:
 
-  429 + retryDelay ≤ 60s  → transient rate limit: sleep + retry (max 3)
-  429 otherwise           → quota exhausted: switch model (sticky), or fail
-  5xx / network           → exponential backoff (1s, 2s, 4s), max 3
-  other 4xx               → config error (bad key / bad request): fail fast
+  429 + retryDelay <= 60s  -> transient rate limit: sleep + retry (max 3)
+  429 otherwise            -> quota exhausted: switch model (sticky), or fail
+  5xx / network            -> exponential backoff (1s, 2s, 4s), max 3
+  other 4xx                -> config error (bad key / bad request): fail fast
 
-Gemma models have no JSON response mode, so JSON is parsed from the text
-(fence stripping + outermost braces), as in the legacy v3 script. Tables
+JSON is parsed from the text (fence stripping + outermost braces). Tables
 are processed in row-chunks so nothing beyond row 40 is ever dropped.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 
 import numpy as np
 import pandas as pd
+import requests
 
 from .pipeline import LogFn, pad_to_schema, dedup_columns
 
-MODELS = ["gemma-4-31b-it", "gemma-4-26b-a4b-it"]
+VSLLM_BASE_URL = os.environ.get("VSLLM_BASE_URL", "https://vsllm.cc/v1")
+MODELS = ["gemini-3.8-flash", "gemini-3.8-flash-api"]
 
 CHUNK_ROWS = 20          # rows per LLM request (reduced from 40 to lower token load)
 MAX_TRANSIENT_RETRIES = 3
 MAX_SERVER_RETRIES = 3
 TRANSIENT_RETRY_DELAY_MAX = 60.0   # seconds; above this treat 429 as exhausted
+REQUEST_TIMEOUT = 120.0            # seconds per HTTP request
 
 
 class LLMError(Exception):
@@ -52,14 +56,34 @@ class _ModelSwitched(Exception):
         self.new_model = new_model
 
 
-def _parse_retry_delay(err) -> float | None:
-    """Extract retryDelay (seconds) from a 429 error's RetryInfo detail."""
-    details = getattr(err, "details", None)
-    if not isinstance(details, dict):
+def _response_text(resp) -> str:
+    text = getattr(resp, "text", "") or ""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err = data.get("error", data)
+            if isinstance(err, dict):
+                text = f"{text} {err.get('message', '')}"
+    except Exception:
+        pass
+    return text
+
+
+def _parse_retry_delay(resp) -> float | None:
+    """Extract retry delay (seconds) from a 429 response."""
+    headers = getattr(resp, "headers", None) or {}
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw:
+        try:
+            return float(str(raw).rstrip("s"))
+        except ValueError:
+            pass
+    try:
+        data = resp.json()
+    except Exception:
         return None
-    # details may be {"error": {...}} or the inner error dict itself
-    err_obj = details.get("error", details)
-    detail_list = err_obj.get("details", []) if isinstance(err_obj, dict) else []
+    err = data.get("error", data) if isinstance(data, dict) else {}
+    detail_list = err.get("details", []) if isinstance(err, dict) else []
     if not isinstance(detail_list, list):
         return None
     for d in detail_list:
@@ -74,44 +98,24 @@ def _parse_retry_delay(err) -> float | None:
     return None
 
 
-def _looks_daily_exhausted(err) -> bool:
+def _looks_daily_exhausted(resp) -> bool:
     """Heuristic: quota message mentions daily/per-day exhaustion."""
-    msg = str(getattr(err, "message", "") or err).lower()
+    msg = _response_text(resp).lower()
     return any(t in msg for t in ("per day", "daily", "quota", "exceeded"))
 
 
-class GemmaClient:
-    def __init__(self, api_key: str | None, log: LogFn | None = None):
+class VSLLMClient:
+    def __init__(self, api_key: str | None, log: LogFn | None = None,
+                 base_url: str | None = None):
         self._api_key = api_key
-        self._client = None
+        self._base_url = (base_url or os.environ.get("VSLLM_BASE_URL")
+                          or VSLLM_BASE_URL).rstrip("/")
         self._model_idx = 0
         self._log = log or (lambda _m: None)
 
     @property
     def current_model(self) -> str:
         return MODELS[self._model_idx]
-
-    # ── client bootstrap ───────────────────────────────────────
-
-    def _get_client(self):
-        if self._client is None:
-            if not self._api_key:
-                raise LLMConfigError(
-                    "No Google AI Studio API key configured — add one in Settings."
-                )
-            from google import genai
-            from google.genai import types
-
-            # Disable SDK-internal retries (it would retry 429s with blind
-            # backoff) — we own the retry/switch policy.
-            try:
-                http_opts = types.HttpOptions(
-                    retry_options=types.HttpRetryOptions(attempts=1)
-                )
-                self._client = genai.Client(api_key=self._api_key, http_options=http_opts)
-            except Exception:
-                self._client = genai.Client(api_key=self._api_key)
-        return self._client
 
     # ── generation with retry / model-switch policy ────────────
 
@@ -123,14 +127,22 @@ class GemmaClient:
                 self._log(f"[LLM] retrying on {sw.new_model}")
 
     def _generate_once(self, prompt: str, max_output_tokens: int) -> str:
-        client = self._get_client()
-        from google.genai import types
-        from google.genai import errors as genai_errors
+        if not self._api_key:
+            raise LLMConfigError(
+                "No VSLLM API key configured — add one in Settings."
+            )
 
-        config = types.GenerateContentConfig(
-            temperature=0.1,
-            max_output_tokens=max_output_tokens,
-        )
+        url = f"{self._base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self.current_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+            "max_tokens": max_output_tokens,
+        }
 
         transient_retries = 0
         server_retries = 0
@@ -138,53 +150,64 @@ class GemmaClient:
 
         while True:
             try:
-                # Use Chat API (avoids AFC warning, cleaner for single-turn)
-                chat = client.chats.create(model=self.current_model)
-                response = chat.send_message(prompt, config=config)
-                return (response.text if response and response.text else "").strip()
-
-            except genai_errors.APIError as e:
-                code = getattr(e, "code", None)
-
-                # 429: rate limit (transient) or quota exhaustion (switch)
-                if code == 429:
-                    if transient_retries >= MAX_TRANSIENT_RETRIES:
-                        return self._switch_or_fail(e)
-                    delay = _parse_retry_delay(e)
-                    if delay is not None and delay <= TRANSIENT_RETRY_DELAY_MAX \
-                            and not _looks_daily_exhausted(e):
-                        transient_retries += 1
-                        wait = min(delay if delay > 0 else 1.0, TRANSIENT_RETRY_DELAY_MAX)
-                        self._log(
-                            f"[LLM] 429 rate limit — waiting {wait:.0f}s "
-                            f"(retry {transient_retries}/{MAX_TRANSIENT_RETRIES})"
-                        )
-                        time.sleep(wait)
-                        continue
-                    return self._switch_or_fail(e)
-
-                # 5xx: server-side, backoff and retry
-                if code is not None and 500 <= code < 600:
-                    if server_retries >= MAX_SERVER_RETRIES:
-                        raise LLMError(f"Server error {code} persisted after retries: {e}") from e
-                    server_retries += 1
-                    self._log(f"[LLM] server error {code} — retrying in {backoff:.0f}s")
-                    time.sleep(backoff)
-                    backoff *= 2
-                    continue
-
-                # Other 4xx (400 bad request, 403 bad key, 404 model id…)
-                raise LLMConfigError(f"API error {code}: {e}") from e
-
-            except LLMError:
-                raise
-            except Exception as e:  # network layer, SDK transport
+                resp = requests.post(
+                    url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT
+                )
+            except requests.RequestException as e:
                 if server_retries >= MAX_SERVER_RETRIES:
                     raise LLMError(f"Network/API failure after retries: {e}") from e
                 server_retries += 1
                 self._log(f"[LLM] network error — retrying in {backoff:.0f}s")
                 time.sleep(backoff)
                 backoff *= 2
+                continue
+
+            code = resp.status_code
+
+            if 200 <= code < 300:
+                try:
+                    data = resp.json()
+                    content = data["choices"][0]["message"]["content"]
+                except Exception as e:
+                    raise LLMError(f"Malformed VSLLM response: {e}") from e
+                return (content or "").strip()
+
+            # 429: rate limit (transient) or quota exhaustion (switch)
+            if code == 429:
+                if transient_retries >= MAX_TRANSIENT_RETRIES:
+                    return self._switch_or_fail(resp)
+                delay = _parse_retry_delay(resp)
+                if (delay is not None
+                        and delay <= TRANSIENT_RETRY_DELAY_MAX
+                        and not _looks_daily_exhausted(resp)):
+                    transient_retries += 1
+                    wait = min(delay if delay > 0 else 1.0,
+                               TRANSIENT_RETRY_DELAY_MAX)
+                    self._log(
+                        f"[LLM] 429 rate limit — waiting {wait:.0f}s "
+                        f"(retry {transient_retries}/{MAX_TRANSIENT_RETRIES})"
+                    )
+                    time.sleep(wait)
+                    continue
+                return self._switch_or_fail(resp)
+
+            # 5xx: server-side, backoff and retry
+            if 500 <= code < 600:
+                if server_retries >= MAX_SERVER_RETRIES:
+                    raise LLMError(
+                        f"Server error {code} persisted after retries: "
+                        f"{_response_text(resp)[:300]}"
+                    )
+                server_retries += 1
+                self._log(f"[LLM] server error {code} — retrying in {backoff:.0f}s")
+                time.sleep(backoff)
+                backoff *= 2
+                continue
+
+            # Other 4xx (400 bad request, 403 bad key, 404 model id…)
+            raise LLMConfigError(
+                f"API error {code}: {_response_text(resp)[:500]}"
+            )
 
     def _switch_or_fail(self, err):
         """Switch to the next model in the chain (sticky), or raise if exhausted."""
@@ -196,8 +219,9 @@ class GemmaClient:
             )
             raise _ModelSwitched(self.current_model)
         raise LLMExhaustedError(
-            f"Quota exhausted on all models ({', '.join(MODELS)}): {err}"
-        ) from err
+            f"Quota exhausted on all models ({', '.join(MODELS)}): "
+            f"{_response_text(err)[:300]}"
+        ) from None
 
     # ── table fixing (chunked) ─────────────────────────────────
 

@@ -16,7 +16,7 @@ from platformdirs import user_config_dir
 APP_NAME = "statementparse"
 
 # Env vars checked (in order) when no key is stored in the config file.
-_KEY_ENV_VARS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+_KEY_ENV_VARS = ("VSLLM_API_KEY",)
 
 _VALID_MODES = ("fast", "thorough")
 

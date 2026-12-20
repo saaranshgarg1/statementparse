@@ -2,7 +2,7 @@
 
 Starts the FastAPI/uvicorn server on a local port, opens the browser,
 and blocks until interrupted. Frozen-exe aware (PyInstaller): points
-Docling at bundled model artifacts when present.
+PaddleX at bundled model artifacts when present.
 """
 
 from __future__ import annotations
@@ -25,15 +25,15 @@ def _pick_port(requested: int | None) -> int:
         return s.getsockname()[1]
 
 
-def _setup_docling_artifacts():
+def _setup_model_cache():
     """If a models/ directory is bundled next to the exe (onedir build),
-    point Docling at it so no runtime model download is needed."""
+    point PaddleX at it so no runtime model download is needed."""
     if not getattr(sys, "frozen", False):
         return
     base = Path(sys.executable).parent
     models = base / "models"
     if models.is_dir():
-        os.environ.setdefault("DOCLING_ARTIFACTS_PATH", str(models))
+        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(models))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,9 +49,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Bind host (default: 127.0.0.1)")
     args = parser.parse_args(argv)
 
-    _setup_docling_artifacts()
+    _setup_model_cache()
 
-    # Import after artifact setup so Docling sees the env var.
+    # Import after model cache setup so PaddleX sees the env var.
     import uvicorn
     from .server import app
 

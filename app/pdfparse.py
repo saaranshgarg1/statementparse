@@ -1,76 +1,98 @@
-"""PDF ingestion: password decryption + Docling converter factory.
+"""PDF ingestion: password decryption + PaddleOCR-VL-1.8 table extraction.
 
-The converter runs the standard Docling pipeline with OCR optionally enabled
-(fast mode skips OCR for speed; thorough mode uses CPU EasyOCR).
-The converter is cached module-level because model loading is expensive.
+PaddleOCR 3.8.0 runs the PaddleOCR-VL-1.8 pipeline by default:
+PP-DocLayoutV4 layout analysis + a 0.9B VLM for region recognition.
+It handles digital and scanned PDFs directly (no separate OCR toggle).
 """
 
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 
-from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
-from docling.datamodel.base_models import InputFormat
-from docling.datamodel.pipeline_options import (
-    EasyOcrOptions,
-    PdfPipelineOptions,
-    TableStructureOptions,
-)
-from docling.document_converter import DocumentConverter, PdfFormatOption
+import pandas as pd
 
-# Watchdog: pathological PDFs must not hang a job forever.
-DOCUMENT_TIMEOUT_SECONDS = 3000       # digital PDFs — no OCR, fast path
-DOCUMENT_TIMEOUT_OCR_SECONDS = 3000  # OCR adds seconds per page; give it room
+PIPELINE_VERSION = "v1.8"
 
-# Below this many extractable text chars per page (averaged), treat the PDF
-# as a scan and run OCR even in fast mode.
-SCANNED_TEXT_CHARS_PER_PAGE = 25
-
-_converter_cache: dict[str, DocumentConverter] = {}
-_converter_lock = threading.Lock()
+_pipeline = None
+_pipeline_lock = threading.Lock()
 
 
 class PDFPasswordError(Exception):
     """Raised when a PDF is encrypted and the provided password fails."""
 
 
-def make_converter(use_ocr: bool = True) -> DocumentConverter:
-    """Build (once) the Docling converter.
+@dataclass
+class ExtractedTable:
+    page_no: int | None
+    df: pd.DataFrame
 
-    Args:
-        use_ocr: If True, enables OCR (for scanned statements). If False,
-                 skips OCR for ~3-5x speedup on digital PDFs.
+
+def _use_fp16(device) -> bool:
+    """True on CUDA GPUs that support fp16 but not bfloat16 (e.g. T4)."""
+    try:
+        import paddle
+        from paddlex.utils.device import get_default_device, parse_device
+
+        if device is None:
+            device = get_default_device()
+        device_type, _ = parse_device(device)
+        if device_type != "gpu":
+            return False
+        if paddle.amp.is_bfloat16_supported():
+            return False
+        return bool(paddle.amp.is_float16_supported())
+    except Exception:
+        return False
+
+
+def _patch_doc_vlm_fp16() -> None:
+    """Make PaddleX's PaddleOCR-VL predictor use fp16 on T4-class GPUs.
+
+    PaddleX hardcodes bfloat16-or-float32 for the local VLM; T4 has no
+    bfloat16, so it falls back to slow fp32. Override the dtype to fp16
+    when bfloat16 is unavailable and fp16 is supported.
     """
-    cache_key = f"ocr_{use_ocr}"
-    global _converter_cache
-    with _converter_lock:
-        if cache_key not in _converter_cache:
-            opts = PdfPipelineOptions()
-            opts.do_ocr = use_ocr
-            opts.do_table_structure = True
-            # Treat everything as parseable content — no picture
-            # classification/description, no embedded picture rendering.
-            # Scanned statement regions must go through OCR + table
-            # structure, never be sidelined as "images".
-            opts.do_picture_classification = False
-            opts.do_picture_description = False
-            opts.generate_picture_images = False
-            opts.table_structure_options = TableStructureOptions(
-                do_cell_matching=True
+    try:
+        from paddlex.inference.models.doc_vlm.predictor import DocVLMLocalPredictor
+    except Exception:
+        return
+    if getattr(DocVLMLocalPredictor, "_fp16_patch_applied", False):
+        return
+    orig_build = DocVLMLocalPredictor._build
+
+    def _build(self, **kwargs):
+        if _use_fp16(self.device):
+            self.dtype = "float16"
+        return orig_build(self, **kwargs)
+
+    DocVLMLocalPredictor._build = _build
+    DocVLMLocalPredictor._fp16_patch_applied = True
+
+
+def _get_pipeline():
+    """Build (once) the PaddleOCR-VL pipeline.
+
+    Model loading is expensive, so the pipeline is cached module-level.
+    The first call downloads the official PaddleOCR-VL-1.8 models.
+    """
+    global _pipeline
+    with _pipeline_lock:
+        if _pipeline is None:
+            _patch_doc_vlm_fp16()
+            from paddleocr import PaddleOCRVL
+
+            _pipeline = PaddleOCRVL(
+                pipeline_version=PIPELINE_VERSION,
+                use_layout_deform=True,
+                use_chart_recognition=False,
+                use_seal_recognition=False,
+                format_block_content=False,
             )
-            if use_ocr:
-                opts.ocr_options = EasyOcrOptions(lang=["en"], use_gpu=False)
-                opts.accelerator_options = AcceleratorOptions(device=AcceleratorDevice.CPU)
-            opts.document_timeout = (
-                DOCUMENT_TIMEOUT_OCR_SECONDS if use_ocr else DOCUMENT_TIMEOUT_SECONDS
-            )
-            _converter_cache[cache_key] = DocumentConverter(
-                format_options={
-                    InputFormat.PDF: PdfFormatOption(pipeline_options=opts)
-                }
-            )
-    return _converter_cache[cache_key]
+    return _pipeline
+
 
 def is_encrypted(path: Path) -> bool:
     """True if the PDF requires a password to open."""
@@ -82,7 +104,7 @@ def is_encrypted(path: Path) -> bool:
     except pikepdf.PasswordError:
         return True
     except pikepdf.PdfError:
-        # Not a readable PDF at all — let Docling produce the real error.
+        # Not a readable PDF at all — let PaddleOCR produce the real error.
         return False
 
 
@@ -104,22 +126,84 @@ def decrypt_pdf(path: Path, password: str, workdir: Path) -> Path:
         ) from e
 
 
-def open_for_docling(path: Path, password: str | None, workdir: Path) -> Path:
-    """Return a path Docling can consume: decrypt if needed, else passthrough."""
-    if password and is_encrypted(path):
-        return decrypt_pdf(path, password, workdir)
-    return path
+def _result_payload(res) -> dict:
+    """Return the page result dict from a PaddleOCR-VL result object."""
+    try:
+        j = res.json
+        if isinstance(j, dict):
+            inner = j.get("res", j)
+            if isinstance(inner, dict) and "parsing_res_list" in inner:
+                return inner
+    except Exception:
+        pass
+    if isinstance(res, dict):
+        if "parsing_res_list" in res:
+            return res
+        inner = res.get("res")
+        if isinstance(inner, dict):
+            return inner
+    return {}
 
 
-def convert_pdf(path: Path, use_ocr: bool = True, log=print):
-    """Run Docling conversion; returns the DoclingDocument.
+def _block_value(block, *names):
+    if isinstance(block, dict):
+        for name in names:
+            if name in block:
+                return block[name]
+    else:
+        for name in names:
+            if hasattr(block, name):
+                return getattr(block, name)
+    return None
 
-    Args:
-        path: Path to the PDF file.
-        use_ocr: If True, runs OCR pipeline (for scanned PDFs).
-                 If False, skips OCR for speed on digital PDFs.
-        log: Optional logging callback.
-    """
-    converter = make_converter(use_ocr=use_ocr)
-    result = converter.convert(str(path))
-    return result.document
+
+def _html_to_df(html: str | None) -> pd.DataFrame | None:
+    """Parse a PaddleOCR-VL table HTML block into a DataFrame."""
+    if not html or not str(html).strip():
+        return None
+    try:
+        tables = pd.read_html(StringIO(str(html)))
+        if tables:
+            return tables[0]
+    except Exception:
+        pass
+    return None
+
+
+def extract_tables(path: Path, log=print) -> list[ExtractedTable]:
+    """Run PaddleOCR-VL-1.8 on a PDF and return extracted table DataFrames."""
+    log(f"{path.name}: loading PaddleOCR-VL-{PIPELINE_VERSION} "
+        f"(first run downloads models)…")
+    pipeline = _get_pipeline()
+    log(f"{path.name}: PaddleOCR-VL-{PIPELINE_VERSION} processing…")
+    results = list(pipeline.predict(str(path)))
+
+    # Merge tables split across pages and relevel titles. Keep per-page
+    # results (concatenate_pages=False) so page numbers stay intact.
+    if len(results) > 1:
+        try:
+            results = list(pipeline.restructure_pages(
+                results,
+                merge_tables=True,
+                relevel_titles=True,
+                concatenate_pages=False,
+            ))
+        except Exception as e:
+            log(f"{path.name}: page restructuring failed ({e}); using raw pages.")
+
+    tables: list[ExtractedTable] = []
+    for idx, res in enumerate(results):
+        payload = _result_payload(res)
+        page_index = payload.get("page_index")
+        page_no = (page_index + 1) if isinstance(page_index, int) else (idx + 1)
+        for block in payload.get("parsing_res_list") or []:
+            label = _block_value(block, "block_label", "label")
+            if label != "table":
+                continue
+            html = _block_value(block, "block_content", "content")
+            df = _html_to_df(html)
+            if df is None or df.empty:
+                log(f"{path.name}: page {page_no}: table block could not be parsed, skipping.")
+                continue
+            tables.append(ExtractedTable(page_no=page_no, df=df))
+    return tables

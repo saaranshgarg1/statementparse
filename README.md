@@ -2,24 +2,32 @@
 
 Turn messy bank-statement PDFs into clean Excel files — on your own machine.
 
-- **Local first**: PDF parsing (OCR included) runs entirely on your computer via [Docling](https://docling-project.github.io/docling/). No statement data leaves your disk unless AI post-processing is needed.
-- **Smart + AI hybrid**: deterministic rules fix most tables instantly (Fast mode); stubborn tables are re-mapped by Gemma models on Google AI Studio (Thorough mode sends everything through AI).
+- **Local first**: PDF parsing (OCR included) runs entirely on your computer via [PaddleOCR-VL-1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8). No statement data leaves your disk unless AI post-processing is needed.
+- **Smart + AI hybrid**: deterministic rules fix most tables instantly (Fast mode); stubborn tables are re-mapped by `gemini-3.8-flash` on VSLLM (Thorough mode sends everything through AI).
+- **Automatic model fallback**: `gemini-3.8-flash` → `gemini-3.8-flash-api` when quota runs out mid-run.
 - **Handles hostile files**: scanned statements (OCR), password-protected PDFs, repeated per-page headers, merged columns, non-transaction junk tables.
-- **Automatic model fallback**: `gemma-4-31b-it` → `gemma-4-26b-a4b-it` when quota runs out mid-run.
 
 ## Run (dev)
 
 ```bash
 uv venv .venv
+uv pip install -r requirements-cpu.txt     # or requirements-gpu.txt on CUDA
 uv pip install -r requirements.txt
 uv run --no-project python -m app.main
+```
+
+For an NVIDIA GPU (e.g. Colab T4), install the CUDA build of PaddlePaddle instead:
+
+```bash
+pip install -r requirements-gpu.txt
+pip install -r requirements.txt
 ```
 
 Browser opens automatically at `http://127.0.0.1:<port>`.
 
 ## Usage
 
-1. **Settings** (top right) → paste a [Google AI Studio API key](https://aistudio.google.com/apikey). Needed for stubborn tables in Fast mode, and always in Thorough mode. Stored only on your machine.
+1. **Settings** (top right) → paste a VSLLM API key (`https://vsllm.cc/v1`). Needed for stubborn tables in Fast mode, and always in Thorough mode. Stored only on your machine.
 2. Drop one or many statement PDFs into the upload box.
 3. Optional: enter the PDF password if the file is encrypted.
 4. Pick a mode:
@@ -30,17 +38,15 @@ Browser opens automatically at `http://127.0.0.1:<port>`.
 ## Build the standalone executable
 
 ```bash
-./build.sh --models        # Linux/macOS
-build.bat --models         # Windows
+./build.sh        # Linux/macOS
+build.bat         # Windows
 ```
 
 Produces `dist/StatementParse/` — a portable folder. Run the executable inside
 it and it starts the local web app and opens your browser.
 
-- `--models` pre-downloads Docling's layout/tableformer/OCR models and bundles
-  them so the app works fully offline on first launch (recommended for
-  distribution; adds a few hundred MB).
-- Without `--models`, models download to the user cache on first run.
+- PaddleOCR-VL models download to the PaddleX cache on first run
+  (`~/.paddlex` by default, or `PADDLE_PDX_CACHE_HOME`).
 
 ### CI builds
 
@@ -53,6 +59,6 @@ git tag v1.0.0 && git push --tags
 
 ## Notes
 
-- App size is large (~1.5–2.5 GB unpacked) due to the OCR/AI parsing stack — that's the price of fully local parsing.
-- API key config lives in your user config dir (`~/.config/statementparse/config.json` on Linux, `%APPDATA%` on Windows); `GEMINI_API_KEY`/`GOOGLE_API_KEY` env vars work too.
+- App size is large due to the OCR/AI parsing stack — that's the price of fully local parsing.
+- API key config lives in your user config dir (`~/.config/statementparse/config.json` on Linux, `%APPDATA%` on Windows); the `VSLLM_API_KEY` env var works too.
 - Extraction scratch data lands next to the executable in `statementparse_data/` (portable builds) or your user data dir (dev mode).

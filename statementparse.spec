@@ -4,10 +4,7 @@
 # Build:  pyinstaller statementparse.spec
 # Output: dist/StatementParse/  (folder with the executable + deps)
 #
-# Docling model artifacts: if a `models/` directory exists next to this
-# spec (created by `docling-tools models download -o models`), it is
-# bundled and the app uses it offline (DOCLING_ARTIFACTS_PATH is set in
-# app/main.py at startup).
+# PaddleOCR-VL models download to the PaddleX cache on first run.
 
 import os
 from pathlib import Path
@@ -22,23 +19,11 @@ datas = [
     (str(project_root / "app" / "static"), "static"),
 ]
 
-# Pre-downloaded Docling models → bundle for offline first run
-models_dir = project_root / "models"
-if models_dir.is_dir():
-    datas.append((str(models_dir), "models"))
-else:
-    print("NOTE: no models/ dir found — exe will download Docling models on first run.")
-
 hiddenimports = [
-    # docling: dynamic pipeline/back-end/plugin imports (factories load these
-    # lazily by name, so PyInstaller's static analysis misses them)
-    *collect_submodules("docling"),
-    "docling_parse",
-    # easyocr / torch bits that PyInstaller misses
-    *collect_submodules("easyocr"),
-    "torch",
-    "torchvision",
-    "torchvision.models",
+    # paddleocr / paddlex: dynamic pipeline/back-end imports
+    *collect_submodules("paddleocr"),
+    *collect_submodules("paddlex"),
+    "paddle",
     # misc
     "uvicorn.logging",
     "uvicorn.loops.auto",
@@ -51,15 +36,14 @@ hiddenimports = [
     "pikepdf",
 ]
 
-# easyocr model/config data files + docling_parse pdf_resources
-datas += collect_data_files("easyocr")
-datas += collect_data_files("docling_parse")
+# paddleocr / paddlex data files
+datas += collect_data_files("paddleocr")
+datas += collect_data_files("paddlex")
 
-# docling registers its model classes via setuptools entry points (pluggy);
+# paddlex registers its model classes via setuptools entry points (pluggy);
 # frozen apps need the dist-info metadata for entry-point discovery.
-# The plugin entry point ("[docling] docling_defaults") lives in docling_slim.
-datas += copy_metadata("docling")
-datas += copy_metadata("docling_slim")
+datas += copy_metadata("paddleocr")
+datas += copy_metadata("paddlex")
 
 a = Analysis(
     ["run.py"],

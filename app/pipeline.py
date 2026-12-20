@@ -352,7 +352,7 @@ def process_table(
     table_idx: int,
     is_first: bool,
     force_llm: bool,
-    llm_client,               # GemmaClient | None (duck-typed: .fix_table)
+    llm_client,               # VSLLMClient | None (duck-typed: .fix_table)
     last_compiled_row: dict | None,
     log: LogFn = _noop_log,
 ) -> pd.DataFrame | None:

@@ -1,9 +1,8 @@
-docling>=2.31.0
-easyocr
+paddleocr[doc-parser]>=3.8.0,<3.9.0
 rapidfuzz>=3.0.0
 pandas>=2.0.0
 openpyxl>=3.1.0
-google-genai>=1.0.0
+requests>=2.31.0
 pikepdf>=8.0.0
 platformdirs>=4.0.0
 fastapi>=0.110.0

@@ -163,7 +163,7 @@
       <div class="banner err" id="settings-msg"></div>
       <div class="settings-row">
         <div class="field">
-          <label for="api-key">Google AI Studio API key</label>
+          <label for="api-key">VSLLM API key</label>
           <input type="password" id="api-key" placeholder="Paste API key…" autocomplete="off">
         </div>
         <button class="secondary" id="btn-clear-key">Remove key</button>
@@ -171,7 +171,7 @@
       </div>
       <div class="settings-hint">
         Needed for stubborn tables (Fast mode) and always in Thorough mode.
-        Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>.
+        Uses <code>https://vsllm.cc/v1</code> with <code>gemini-3.8-flash</code>.
         Stored only on this computer. <span id="key-status"></span>
       </div>
     </div>
@@ -207,7 +207,7 @@
   <!-- ══ results ══ -->
   <div id="job-area"></div>
 
-  <footer>Processed locally by Docling · AI post-processing via Google AI Studio</footer>
+  <footer>Processed locally by PaddleOCR-VL · AI post-processing via VSLLM</footer>
 </div>
 
 <script>
