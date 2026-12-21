@@ -1,8 +1,10 @@
-"""FastAPI server: static UI + JSON API for jobs and settings."""
+"""FastAPI UI with private, unguessable job links for previews and exports."""
 
 from __future__ import annotations
 
+import shutil
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -10,10 +12,17 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config as config_mod
 from .jobs import JobManager
 
 app = FastAPI(title="StatementParse", docs_url=None, redoc_url=None)
+
+
+@app.middleware("http")
+async def keep_job_links_private(request, call_next):
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 def static_dir() -> Path:
@@ -47,37 +56,11 @@ def index():
     return FileResponse(static_dir() / "index.html")
 
 
-# ── settings ──────────────────────────────────────────────────
-
-@app.get("/api/settings")
-def get_settings():
-    settings = config_mod.load_settings()
-    return {
-        "api_key_set": bool(settings["api_key"]),
-        "api_key_masked": config_mod.mask_key(settings["api_key"]),
-        "default_mode": settings["default_mode"],
-    }
-
-
-@app.post("/api/settings")
-def update_settings(api_key: str = Form(default=""), default_mode: str = Form(default="")):
-    # Empty api_key field = clear the stored key; omitted (None) = leave as-is.
-    key: str | None = api_key if api_key != "" else ""
-    mode: str | None = default_mode or None
-    updated = config_mod.save_settings(api_key=key, default_mode=mode)
-    return {
-        "api_key_set": bool(updated["api_key"]),
-        "api_key_masked": config_mod.mask_key(updated["api_key"]),
-        "default_mode": updated["default_mode"],
-    }
-
-
 # ── health ────────────────────────────────────────────────────
 
 @app.get("/api/health")
 def health():
-    settings = config_mod.load_settings()
-    return {"status": "ok", "api_key_set": bool(settings["api_key"])}
+    return {"status": "ok", "engine": "paddle"}
 
 
 # ── jobs ──────────────────────────────────────────────────────
@@ -86,35 +69,49 @@ def health():
 async def create_job(
     files: list[UploadFile] = File(...),
     password: str = Form(default=""),
-    mode: str = Form(default=""),
+    full_page_recovery: bool = Form(default=True),
+    use_layout_deform: bool = Form(default=True),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
-    valid_modes = ("fast", "thorough")
-    settings = config_mod.load_settings()
-    resolved_mode = mode if mode in valid_modes else settings["default_mode"]
+    for f in files:
+        if not f.filename or not f.filename.lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail="Only PDF files are accepted.")
 
     upload_dir = data_dir() / "uploads" / uuid.uuid4().hex[:12]
     upload_dir.mkdir(parents=True, exist_ok=True)
 
     saved: list[Path] = []
     names: list[str] = []
-    for f in files:
-        if not f.filename or not f.filename.lower().endswith(".pdf"):
-            raise HTTPException(status_code=400,
-                                detail=f"'{f.filename}' is not a PDF file.")
-        dest = upload_dir / Path(f.filename).name
-        content = await f.read()
-        dest.write_bytes(content)
-        saved.append(dest)
-        names.append(Path(f.filename).name)
+    try:
+        for idx, f in enumerate(files):
+            name = Path(f.filename.replace("\\", "/")).name
+            dest = upload_dir / f"{idx}.pdf"
+            size = 0
+            with dest.open("wb") as output:
+                while chunk := await f.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > 200 * 1024 * 1024:
+                        raise HTTPException(status_code=413, detail="Each PDF must be at most 200 MB.")
+                    output.write(chunk)
+            if not size:
+                raise HTTPException(status_code=400, detail=f"'{name}' is empty.")
+            saved.append(dest)
+            names.append(name)
+    except Exception:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise
+    finally:
+        for f in files:
+            await f.close()
 
     job = manager.create_job(
         file_paths=saved,
         original_names=names,
         password=password or None,
-        mode=resolved_mode,
+        full_page_recovery=full_page_recovery,
+        use_layout_deform=use_layout_deform,
     )
     return {"job_id": job.id}
 
@@ -134,6 +131,13 @@ def job_status(job_id: str, since: int = 0):
                 "row_count": fr.row_count,
                 "table_count": fr.table_count,
                 "columns": fr.columns,
+                "warning_count": len(fr.warnings),
+                "warnings": list(fr.warnings),
+                "unstructured_count": fr.unstructured_count,
+                "raw_view_count": fr.raw_view_count,
+                "needs_review": bool(fr.warnings or fr.error or fr.progress.get("missing_pages") or fr.progress.get("failed_pages")),
+                "progress": dict(fr.progress),
+                "elapsed_seconds": round((fr.finished_at or time.monotonic()) - fr.started_at, 1) if fr.started_at else 0,
                 "has_xlsx": fr.xlsx_path is not None,
             }
             for fr in job.files
@@ -141,7 +145,8 @@ def job_status(job_id: str, since: int = 0):
         return {
             "job_id": job.id,
             "status": job.status,
-            "mode": job.mode,
+            "options": {"full_page_recovery": job.full_page_recovery,
+                        "use_layout_deform": job.use_layout_deform},
             "error": job.error,
             "files": files,
             "log": log_lines,

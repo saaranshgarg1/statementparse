@@ -1,0 +1,3 @@
+-r requirements-gpu.txt
+-r requirements.txt
+pyngrok>=7.0,<8.0

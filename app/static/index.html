@@ -69,27 +69,20 @@
     border: 1px solid var(--border); border-radius: 7px; padding: 9px 10px; font-size: 14px;
     min-width: 220px;
   }
-  .modes { display: flex; gap: 0; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
-  .modes label {
-    padding: 9px 14px; font-size: 13px; cursor: pointer; background: #fff; color: var(--muted);
-    display: flex; gap: 6px; align-items: center;
-  }
-  .modes input { accent-color: var(--accent); }
-  .modes label.active { background: #f0f5ff; color: var(--accent); font-weight: 600; }
-
+  .quality-options { border: 1px solid var(--border); border-radius: 7px; margin: 16px 0 0; padding: 12px; }
+  .quality-options legend { font-size: 13px; font-weight: 600; padding: 0 4px; }
+  .quality-options label { display: block; margin: 7px 0; font-size: 14px; }
+  .quality-options p, .progress-detail, .job-summary { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .review-note { color: #92400e; background: #fffbeb; padding: 10px; border-radius: 6px; margin-top: 10px; font-size: 13px; }
+  .review-note ul { padding-left: 18px; }
+  .file-progress { margin-top: 10px; font-weight: 600; font-size: 13px; }
+  .coverage { width: 100%; height: 8px; margin-top: 7px; }
   .banner {
     border-radius: 8px; padding: 10px 14px; font-size: 13px; margin-bottom: 12px;
     display: none;
   }
   .banner.err { background: #fef2f2; color: var(--err); border: 1px solid #fecaca; }
   .banner.ok { background: #f0fdf4; color: var(--ok); border: 1px solid #bbf7d0; }
-
-  /* ── settings ── */
-  .settings-body { display: none; }
-  .settings-open .settings-body { display: block; }
-  .settings-row { display: flex; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
-  .settings-hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
-  .settings-hint a { color: var(--accent); }
 
   /* ── job / file cards ── */
   .filecard { border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; background: var(--surface); }
@@ -109,14 +102,6 @@
     border-radius: 50%; display: inline-block; animation: spin .8s linear infinite;
     vertical-align: -2px; margin-right: 6px;
   }
-  .progress-bar {
-    width: 100%; height: 6px; background: #e2e7ee; border-radius: 3px;
-    overflow: hidden; margin-top: 6px;
-  }
-  .progress-bar .fill {
-    height: 100%; background: var(--accent); transition: width .3s ease;
-  }
-  .file-progress { font-size: 11px; color: var(--muted); margin-top: 4px; }
   @keyframes spin { to { transform: rotate(360deg); } }
 
   .logbox {
@@ -151,31 +136,9 @@
   <header>
     <div>
       <h1>Statement<span>Parse</span></h1>
-      <div class="sub">Bank statement PDF → clean Excel. Runs entirely on your machine.</div>
+      <div class="sub">Bank statement PDF → Excel, with raw extraction sheets for review.</div>
     </div>
-    <button class="secondary" id="btn-settings">⚙ Settings</button>
   </header>
-
-  <!-- ══ settings ══ -->
-  <div class="card" id="settings-card">
-    <h2>Settings</h2>
-    <div class="settings-body">
-      <div class="banner err" id="settings-msg"></div>
-      <div class="settings-row">
-        <div class="field">
-          <label for="api-key">VSLLM API key</label>
-          <input type="password" id="api-key" placeholder="Paste API key…" autocomplete="off">
-        </div>
-        <button class="secondary" id="btn-clear-key">Remove key</button>
-        <button id="btn-save-key">Save key</button>
-      </div>
-      <div class="settings-hint">
-        Needed for stubborn tables (Fast mode) and always in Thorough mode.
-        Uses <code>https://vsllm.cc/v1</code> with <code>gemini-3.8-flash</code>.
-        Stored only on this computer. <span id="key-status"></span>
-      </div>
-    </div>
-  </div>
 
   <!-- ══ upload ══ -->
   <div class="card">
@@ -188,17 +151,18 @@
     </div>
     <div class="filelist" id="filelist"></div>
 
+    <fieldset class="quality-options">
+      <legend>Quality and speed — both checks enabled by default</legend>
+      <label><input type="checkbox" id="full-page-recovery" checked> Check every full page for missed rows</label>
+      <p>More complete comparison with layout tables, with extra inference time. Turn off to retry only pages without structured tables; partial omissions may remain.</p>
+      <label><input type="checkbox" id="layout-deform" checked> Refine detected layouts</label>
+      <p>Additional Paddle layout processing. Turn off for speed and compare raw output. Switching this option between jobs adds model startup time.</p>
+    </fieldset>
+
     <div class="upload-controls">
       <div class="field">
-        <label>PDF password (if protected)</label>
+        <label for="pdf-password">PDF password (if protected)</label>
         <input type="password" id="pdf-password" placeholder="Optional" autocomplete="off">
-      </div>
-      <div class="field">
-        <label>Processing mode</label>
-        <div class="modes" id="modes">
-          <label data-mode="fast"><input type="radio" name="mode" value="fast" checked> Fast — smart rules first, AI only if needed</label>
-          <label data-mode="thorough"><input type="radio" name="mode" value="thorough"> Thorough — AI on every table</label>
-        </div>
       </div>
       <button id="btn-extract" disabled>Extract → Excel</button>
     </div>
@@ -207,7 +171,7 @@
   <!-- ══ results ══ -->
   <div id="job-area"></div>
 
-  <footer>Processed locally by PaddleOCR-VL · AI post-processing via VSLLM</footer>
+  <footer>Paddle extraction · No API key required · Verify financial values against the PDF before use.</footer>
 </div>
 
 <script>
@@ -216,50 +180,6 @@
 const $ = (sel) => document.querySelector(sel);
 
 let selectedFiles = [];
-let pollTimer = null;
-let logCursor = 0;
-
-/* ── settings ─────────────────────────────────────────── */
-
-async function loadSettings() {
-  try {
-    const r = await fetch("/api/settings");
-    const s = await r.json();
-    $("#key-status").textContent = s.api_key_set
-      ? `Current key: ${s.api_key_masked}` : "No key saved yet.";
-  } catch (e) { /* server not ready */ }
-}
-
-$("#btn-settings").addEventListener("click", () => {
-  $("#settings-card").classList.toggle("settings-open");
-});
-
-async function saveKey(clear) {
-  const msg = $("#settings-msg");
-  msg.style.display = "none";
-  const fd = new FormData();
-  if (clear) {
-    fd.append("api_key", "");
-    fd.append("clear", "1");
-  } else {
-    const v = $("#api-key").value.trim();
-    if (!v) { showBanner(msg, "Paste a key first.", "err"); return; }
-    fd.append("api_key", v);
-  }
-  try {
-    const r = await fetch("/api/settings", { method: "POST", body: fd });
-    const s = await r.json();
-    $("#api-key").value = "";
-    $("#key-status").textContent = s.api_key_set
-      ? `Saved. Current key: ${s.api_key_masked}` : "No key saved.";
-    if (!clear) showBanner(msg, "API key saved.", "ok");
-  } catch (e) {
-    showBanner(msg, "Could not save: " + e.message, "err");
-  }
-}
-
-$("#btn-save-key").addEventListener("click", () => saveKey(false));
-$("#btn-clear-key").addEventListener("click", () => saveKey(true));
 
 function showBanner(el, text, kind) {
   el.textContent = text;
@@ -284,8 +204,7 @@ dropzone.addEventListener("drop", e => addFiles(e.dataTransfer.files));
 function addFiles(list) {
   for (const f of list) {
     if (!f.name.toLowerCase().endsWith(".pdf")) continue;
-    if (!selectedFiles.some(x => x.name === f.name && x.size === f.size))
-      selectedFiles.push(f);
+    selectedFiles.push(f);
   }
   renderFileList();
 }
@@ -296,7 +215,7 @@ function renderFileList() {
   selectedFiles.forEach((f, i) => {
     const row = document.createElement("div");
     const size = (f.size / 1024 / 1024).toFixed(1);
-    row.innerHTML = `📄 ${f.name} <span style="color:var(--muted)">(${size} MB)</span><span class="x" title="remove">×</span>`;
+    row.innerHTML = `📄 ${esc(f.name)} <span style="color:var(--muted)">(${size} MB)</span><span class="x" title="remove">×</span>`;
     row.querySelector(".x").addEventListener("click", () => {
       selectedFiles.splice(i, 1); renderFileList();
     });
@@ -305,30 +224,20 @@ function renderFileList() {
   $("#btn-extract").disabled = selectedFiles.length === 0;
 }
 
-/* mode toggle highlight */
-document.querySelectorAll("#modes label").forEach(l => {
-  l.querySelector("input").addEventListener("change", () => paintModes());
-});
-function paintModes() {
-  document.querySelectorAll("#modes label").forEach(l => {
-    l.classList.toggle("active", l.querySelector("input").checked);
-  });
-}
-paintModes();
-
 /* ── job submission & polling ─────────────────────────── */
 
 $("#btn-extract").addEventListener("click", async () => {
   const msg = $("#upload-msg");
   msg.style.display = "none";
 
-  const mode = document.querySelector('input[name=mode]:checked').value;
   const fd = new FormData();
   selectedFiles.forEach(f => fd.append("files", f));
   fd.append("password", $("#pdf-password").value);
-  fd.append("mode", mode);
+  fd.append("full_page_recovery", $("#full-page-recovery").checked);
+  fd.append("use_layout_deform", $("#layout-deform").checked);
 
   $("#btn-extract").disabled = true;
+  $("#btn-extract").textContent = "Uploading PDFs…";
   try {
     const r = await fetch("/api/jobs", { method: "POST", body: fd });
     if (!r.ok) {
@@ -344,68 +253,101 @@ $("#btn-extract").addEventListener("click", async () => {
     showBanner(msg, e.message, "err");
   } finally {
     $("#btn-extract").disabled = selectedFiles.length === 0;
+    $("#btn-extract").textContent = "Extract → Excel";
   }
 });
 
 function startPolling(jobId) {
-  logCursor = 0;
+  let logCursor = 0;
+  let polling = false;
   const area = $("#job-area");
   const card = document.createElement("div");
   card.className = "card";
   card.innerHTML = `<h2>Extraction job</h2>
+    <p class="job-summary" role="status"></p>
+    <p class="progress-detail poll-state" role="status"></p>
     <div class="job-files"></div>
     <div class="logbox" id="logbox"></div>`;
   area.prepend(card);
 
-  pollTimer = setInterval(async () => {
+  const pollTimer = setInterval(async () => {
+    if (polling) return;
+    polling = true;
     try {
       const r = await fetch(`/api/jobs/${jobId}?since=${logCursor}`);
-      if (!r.ok) throw new Error("job fetch failed");
+      if (!r.ok) throw new Error(`Server returned ${r.status}.`);
       const job = await r.json();
+      card.querySelector(".poll-state").textContent = "";
+      const completed = job.files.filter(f => f.status === "done" || f.status === "error").length;
+      card.querySelector(".job-summary").textContent = `${job.status === "queued" ? "Queued behind earlier uploads" : job.status === "running" ? "Processing" : "Finished"} · ${completed}/${job.files.length} files finished · Full-page checks: ${job.options.full_page_recovery ? "every page" : "missing tables only"} · Layout refinement: ${job.options.use_layout_deform ? "on" : "off"}${job.error ? " · " + job.error : ""}`;
       renderFiles(card.querySelector(".job-files"), job, jobId);
       appendLog(card.querySelector("#logbox"), job.log);
-      logCursor += job.log.length;
+      if (job.log.length) logCursor = job.log[job.log.length - 1].i + 1;
       if (job.status === "done" || job.status === "error") {
         clearInterval(pollTimer);
         $("#btn-extract").disabled = selectedFiles.length === 0;
         if (job.status === "error") appendLogLine(card.querySelector("#logbox"),
           { level: "error", msg: "JOB FAILED: " + (job.error || "unknown error") });
       }
-    } catch (e) { /* transient poll failure — keep trying */ }
+    } catch (e) { card.querySelector(".poll-state").textContent = "Status update unavailable; retrying. " + e.message; }
+    finally { polling = false; }
   }, 1000);
 }
 
 function renderFiles(container, job, jobId) {
-  container.innerHTML = "";
   job.files.forEach((f, idx) => {
+    const existing = container.children[idx];
+    const previousPreview = existing?.querySelector(".preview-wrap");
+    const previousWarnings = existing?.querySelector("details");
     const div = document.createElement("div");
     div.className = "filecard";
     const running = f.status === "running";
     const spin = running ? '<span class="spinner"></span>' : "";
-    const meta = [];
-    if (f.table_count) meta.push(`${f.table_count} tables`);
-    if (f.row_count) meta.push(`${f.row_count} rows`);
-    const progressHtml = running ? `
-      <div class="file-progress" id="progress-${jobId}-${idx}">Processing…</div>
-      <div class="progress-bar"><div class="fill" style="width: 0%"></div></div>` : "";
+    const p = f.progress || {};
+    const stages = {queued: "Queued", opening: "Opening PDF", loading: "Preparing Paddle / waiting for the shared GPU", extracting: "Extracting tables with Paddle", recovery: "Checking full-page extraction", complete: "Extraction finished", compiling: "Compiling transactions", exporting: "Writing Excel workbook", done: "Workbook ready", error: "Processing stopped"};
+    const meta = [`${f.table_count} structured tables`, `${f.row_count} compiled rows`, `${Math.floor(f.elapsed_seconds)}s elapsed`];
+    if (f.raw_view_count) meta.push(`${f.raw_view_count} saved source views`);
+    if (p.row_count != null) meta.push(`${p.row_count} raw row observations (views may overlap)`);
+    if (p.recovery_attempts != null) meta.push(`${p.recovery_attempts} full-page recovery attempts`);
+    const pageInfo = [];
+    if (p.page_no) pageInfo.push(`Current page ${p.page_no}${p.total_pages ? "/" + p.total_pages : ""}`);
+    if (p.total_pages) pageInfo.push(`${p.processed_pages || 0}/${p.total_pages} pages read`);
+    if (p.covered_pages != null && p.total_pages) pageInfo.push(`Structured tables on ${p.covered_pages}/${p.total_pages} pages`);
+    const coverage = p.total_pages && p.processed_pages != null
+      ? `<progress class="coverage" max="${Number(p.total_pages)}" value="${Number(p.processed_pages)}" aria-label="PDF pages read"></progress>` : "";
+    const progressHtml = `<div class="file-progress">${esc(stages[p.stage] || p.stage || "Queued")}</div>
+      <div class="progress-detail">${esc(pageInfo.join(" · "))}</div>${coverage}
+      <div class="progress-detail">${esc(p.reason || p.detail || "Waiting for a file worker")}</div>`;
     const actions = [];
     if (f.has_xlsx)
-      actions.push(`<button class="secondary" onclick="downloadResult('${jobId}', ${idx})">⬇ Download Excel</button>`);
-    if (f.has_xlsx)
+      actions.push(`<button class="secondary" onclick="downloadResult('${jobId}', ${idx})">⬇ ${f.row_count ? "Download Excel" : "Download raw review workbook"}</button>`);
+    if (f.has_xlsx && f.row_count)
       actions.push(`<button class="secondary" onclick="togglePreview(this, '${jobId}', ${idx})">Preview</button>`);
+    const warningHtml = f.warnings.length ? `<details class="review-note"${previousWarnings?.open ? " open" : ""}>
+      <summary>${f.warnings.length} review note(s) — also saved in the Review sheet</summary>
+      <ul>${f.warnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul></details>` : "";
+    const extractionFinished = ["complete", "compiling", "exporting", "done", "error"].includes(p.stage);
+    const failedPages = p.failed_pages || [];
+    const missingPages = p.missing_pages || [];
+    const incompleteHtml = extractionFinished && (failedPages.length || missingPages.length) ? `<div class="fileerr">${failedPages.length ? `Extraction failed on page(s) ${esc(failedPages.join(", "))}. ` : ""}${missingPages.length ? `No structured table on page(s) ${esc(missingPages.join(", "))}. ` : ""}Statement may be incomplete. Check these pages in the PDF for omitted transactions.</div>` : "";
+    const sourceTextHtml = f.unstructured_count ? `<div class="progress-detail">${f.unstructured_count} source-text view(s) saved outside the table (for example headings or unaligned details). Review Sources and Raw sheets if transaction details are missing.</div>` : "";
     div.innerHTML = `
       <div class="head">
         <div>
           <div class="name">${spin}${esc(f.filename)}</div>
           <div class="meta">${meta.join(" · ")}</div>
         </div>
-        <span class="status-pill ${f.status}">${f.status}</span>
+        <span class="status-pill ${f.status}">${f.status === "done" && f.needs_review ? "Ready · review required" : esc(f.status)}</span>
       </div>
       ${f.error ? `<div class="fileerr">${esc(f.error)}</div>` : ""}
       ${progressHtml}
+      ${incompleteHtml}
+      ${sourceTextHtml}
+      ${warningHtml}
       ${actions.length ? `<div class="actions">${actions.join("")}</div>` : ""}
       <div class="preview-wrap" style="display:none"></div>`;
-    container.appendChild(div);
+    if (previousPreview) div.querySelector(".preview-wrap").replaceWith(previousPreview);
+    if (existing) existing.replaceWith(div); else container.appendChild(div);
   });
 }
 
@@ -422,61 +364,6 @@ function appendLogLine(box, l) {
   box.appendChild(span);
   box.scrollTop = box.scrollHeight;
 
-  // Update progress bar for running files based on log message
-  updateProgressFromLog(l.msg);
-}
-
-function updateProgressFromLog(msg) {
-  // Match: "filename: stage X/4 — ..." or "table X: chunk Y/Z ..."
-  const stageMatch = msg.match(/^(.+?):\s*stage\s+(\d+)\/4\s*—/);
-  const chunkMatch = msg.match(/^(.+?):\s*table\s+\d+\/\d+.*chunk\s+(\d+)\/(\d+)/);
-  const doneMatch = msg.match(/^(.+?):\s*stage\s+4\/4/);
-  const doneTotalMatch = msg.match(/^(.+?):\s*✓\s*(.+?):\s*(\d+)\s+rows/);
-
-  if (stageMatch) {
-    const filename = stageMatch[1].trim();
-    const stage = parseInt(stageMatch[2]);
-    updateFileProgress(filename, { stage, totalStages: 4 });
-  } else if (chunkMatch) {
-    const filename = chunkMatch[1].trim();
-    const chunk = parseInt(chunkMatch[2]);
-    const totalChunks = parseInt(chunkMatch[3]);
-    updateFileProgress(filename, { stage: 3, chunk, totalChunks });
-  } else if (doneMatch) {
-    const filename = doneMatch[1].trim();
-    updateFileProgress(filename, { stage: 4, totalStages: 4 });
-  } else if (doneTotalMatch) {
-    const filename = doneTotalMatch[1].trim();
-    updateFileProgress(filename, { complete: true });
-  }
-}
-
-function updateFileProgress(filename, info) {
-  // Find the file card by filename in the DOM
-  const cards = document.querySelectorAll(".filecard");
-  for (const card of cards) {
-    const nameEl = card.querySelector(".name");
-    if (nameEl && nameEl.textContent.includes(filename)) {
-      const progressEl = card.querySelector(".file-progress");
-      const barFill = card.querySelector(".progress-bar .fill");
-
-      if (progressEl) {
-        if (info.complete) {
-          progressEl.textContent = "Complete";
-          if (barFill) barFill.style.width = "100%";
-        } else if (info.chunk && info.totalChunks) {
-          const pct = Math.round((info.chunk / info.totalChunks) * 100);
-          progressEl.textContent = `Table ${info.stage}/4 — LLM chunk ${info.chunk}/${info.totalChunks}`;
-          if (barFill) barFill.style.width = `${pct}%`;
-        } else if (info.stage && info.totalStages) {
-          const pct = Math.round((info.stage / info.totalStages) * 100);
-          progressEl.textContent = `Stage ${info.stage}/${info.totalStages}`;
-          if (barFill) barFill.style.width = `${pct}%`;
-        }
-      }
-      break;
-    }
-  }
 }
 
 async function togglePreview(btn, jobId, idx) {
@@ -515,8 +402,6 @@ function esc(s) {
     c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-/* boot */
-loadSettings();
 </script>
 </body>
 </html>
