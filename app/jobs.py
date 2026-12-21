@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,7 +14,7 @@ import pandas as pd
 
 from . import pdfparse
 from .export import to_xlsx
-from .pipeline import compile_tables
+from .pipeline import compile_tables, refine_financial_table
 
 
 @dataclass
@@ -41,6 +42,9 @@ class Job:
     password: str | None
     full_page_recovery: bool = True
     use_layout_deform: bool = True
+    llm_mode: str = "off"
+    llm_passes: int = 1
+    llm_api_key: str | None = field(default=None, repr=False)
     status: str = "queued"
     log: list[dict] = field(default_factory=list)
     files: list[FileResult] = field(default_factory=list)
@@ -68,11 +72,19 @@ class JobManager:
 
     def create_job(self, file_paths: list[Path], original_names: list[str],
                    password: str | None, full_page_recovery: bool = True,
-                   use_layout_deform: bool = True) -> Job:
+                   use_layout_deform: bool = True, llm_mode: str = "off",
+                   llm_passes: int = 1, llm_api_key: str = "", llm_consent: bool = False) -> Job:
         if not file_paths or len(file_paths) != len(original_names):
             raise ValueError("Each PDF must have an original filename.")
+        if llm_mode not in ("off", "fast", "thorough") or not 1 <= llm_passes <= 3:
+            raise ValueError("Invalid LLM processing options.")
+        if llm_mode != "off" and not llm_consent:
+            raise ValueError("External table processing requires explicit consent.")
         job = Job(uuid.uuid4().hex, file_paths, original_names, password,
-                  full_page_recovery=full_page_recovery, use_layout_deform=use_layout_deform)
+                  full_page_recovery=full_page_recovery, use_layout_deform=use_layout_deform,
+                  llm_mode=llm_mode, llm_passes=llm_passes,
+                  llm_api_key=(llm_api_key.strip() or os.environ.get("VSLLM_API_KEY", "").strip() or None)
+                  if llm_mode != "off" else None)
         job.files = [FileResult(filename=name) for name in original_names]
         with self._jobs_lock:
             self._jobs[job.id] = job
@@ -98,7 +110,7 @@ class JobManager:
 
     def _execute(self, job: Job):
         job.status = "running"
-        job.add_log(f"Job started — Paddle only, files: {len(job.file_paths)}")
+        job.add_log(f"Job started — LLM {job.llm_mode}, files: {len(job.file_paths)}")
         try:
             # CPU compilation/export overlaps the next file's GPU extraction.
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -117,6 +129,7 @@ class JobManager:
             job.add_log(f"Job failed: {exc}", level="error")
         finally:
             job.password = None
+            job.llm_api_key = None
 
     def _process_file(self, job: Job, idx: int, path: Path, result: FileResult):
         result.status = "running"
@@ -128,6 +141,8 @@ class JobManager:
         warnings = result.warnings
 
         def log(message, level="info"):
+            if message.startswith("ERROR:"):
+                level = "error"
             if level == "warn" or message.startswith("WARNING:"):
                 warnings.append(message)
                 level = "warn"
@@ -176,13 +191,28 @@ class JobManager:
                 compilation_error = str(exc)
                 log(f"WARNING: Compilation failed: {exc}. Raw tables preserved.")
                 merged = pd.DataFrame()
+            deterministic = merged.copy(deep=True)
+            if job.llm_mode != "off" and not merged.empty:
+                if not job.llm_api_key:
+                    log("WARNING: LLM processing skipped: no VSLLM key supplied; deterministic output retained.")
+                else:
+                    from .llm import VSLLMClient
+                    client = VSLLMClient(job.llm_api_key, log=log, progress=progress)
+                    try:
+                        merged = refine_financial_table(deterministic, client, job.llm_mode, job.llm_passes, log, progress)
+                    except Exception:
+                        log("WARNING: Optional LLM processing failed; deterministic output retained.")
+                        merged = deterministic
+                    finally:
+                        client._api_key = None
             log(f"{result.filename}: stage 3/4 — preparing review sheets")
             result.row_count = len(merged)
             result.columns = [str(col) for col in merged.columns]
             output = workdir / f"Extracted_{Path(result.filename).stem}.xlsx"
             log(f"{result.filename}: stage 4/4 — Excel export")
             progress({"stage": "exporting", "detail": "Writing Statement, Raw, Sources and Review sheets"})
-            to_xlsx(merged, output, raw_tables=extracted, warnings=warnings)
+            to_xlsx(merged, output, raw_tables=extracted, warnings=warnings,
+                    deterministic=deterministic if job.llm_mode != "off" else None)
             result.xlsx_path = output
             if merged.empty:
                 raise ValueError(compilation_error or "No reliable transaction table compiled. Review the raw sheets in the export.")

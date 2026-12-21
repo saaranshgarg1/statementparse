@@ -1,6 +1,7 @@
 """Unit tests for PaddleOCR-VL result parsing helpers (no paddleocr needed)."""
 
 import pandas as pd
+import pytest
 
 from app import pdfparse
 from app.pdfparse import _block_value, _html_to_df, _result_payload
@@ -259,3 +260,70 @@ def test_native_pdf_evidence_retained_and_missing_dates_flagged(monkeypatch, tmp
     tables = pdfparse.extract_tables(path, messages.append, full_page_recovery=False)
     assert any(table.unstructured and table.df['Region'].iloc[0] == 'native PDF text' for table in tables)
     assert any('absent from structured extraction' in message for message in messages)
+
+
+@pytest.mark.parametrize('torch_installed', [True, False])
+def test_model_initialization_never_inserts_or_replaces_torch(monkeypatch, torch_installed):
+    import sys
+    from types import ModuleType
+
+    torch = ModuleType('torch')
+    if torch_installed:
+        monkeypatch.setitem(sys.modules, 'torch', torch)
+    else:
+        monkeypatch.delitem(sys.modules, 'torch', raising=False)
+    paddle = ModuleType('paddle')
+    paddle.Tensor = type('Tensor', (), {})
+    paddleocr = ModuleType('paddleocr')
+    expected = object()
+    paddleocr.PaddleOCRVL = lambda **kwargs: expected
+    monkeypatch.setitem(sys.modules, 'paddle', paddle)
+    monkeypatch.setitem(sys.modules, 'paddleocr', paddleocr)
+    monkeypatch.setattr(pdfparse, '_pipeline', None)
+    monkeypatch.setattr(pdfparse, '_pipeline_layout_deform', None)
+    monkeypatch.setattr(pdfparse, '_make_paddlex_init_idempotent', lambda: None)
+    monkeypatch.setattr(pdfparse, '_patch_doc_vlm_fp16', lambda: None)
+    assert pdfparse._get_pipeline() is expected
+    if torch_installed:
+        assert sys.modules['torch'] is torch
+    else:
+        assert 'torch' not in sys.modules
+
+
+def test_initialization_error_retains_cause_and_full_traceback(monkeypatch):
+    failure = AttributeError("'NoneType' object has no attribute 'Tensor'")
+
+    def broken_dependency(**kwargs):
+        raise failure
+
+    monkeypatch.setattr(pdfparse, '_get_pipeline', broken_dependency)
+    monkeypatch.setattr(pdfparse, '_pdf_page_count', lambda path: 11)
+    messages, events = [], []
+    with pytest.raises(pdfparse.PaddleInitializationError) as raised:
+        pdfparse.extract_tables(pdfparse.Path('x.pdf'), messages.append, progress=events.append)
+    assert raised.value.__cause__ is failure
+    assert any('Traceback (most recent call last)' in message and 'broken_dependency' in message for message in messages)
+    assert events[-1]['stage'] == 'error'
+    assert events[-1]['error_origin'] == 'model_initialization'
+    assert events[-1]['processed_pages'] == 0
+
+
+def test_lazy_dependency_failure_at_zero_pages_does_not_retry_document(monkeypatch):
+    failure = AttributeError("'NoneType' object has no attribute 'Tensor'")
+
+    class BrokenRuntime:
+        def predict(self, path):
+            raise failure
+
+    monkeypatch.setattr(pdfparse, '_get_pipeline', lambda **kwargs: BrokenRuntime())
+    monkeypatch.setattr(pdfparse, '_pdf_page_count', lambda path: 11)
+    retries = []
+    monkeypatch.setattr(pdfparse, '_recover_page', lambda *args: retries.append(args))
+    messages, events = [], []
+    with pytest.raises(pdfparse.PaddleInitializationError) as raised:
+        pdfparse.extract_tables(pdfparse.Path('x.pdf'), messages.append, progress=events.append)
+    assert raised.value.__cause__ is failure
+    assert retries == []
+    assert events[-1]['processed_pages'] == 0
+    assert events[-1]['error_origin'] == 'model_initialization'
+    assert any('layout/OCR failure traceback' in message for message in messages)

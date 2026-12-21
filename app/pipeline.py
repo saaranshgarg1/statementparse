@@ -119,7 +119,7 @@ def score_row_as_header(row: pd.Series, debug: bool = False) -> float:
         return 0.5
     score = ev_for / total
     if debug:
-        print(f"  hdr_score={score:.2f} for={ev_for:.1f} against={ev_against:.1f} cells={cells}")
+        print(f"  hdr_score={score:.2f} for={ev_for:.1f} against={ev_against:.1f} cells={len(cells)}")
     return score
 
 
@@ -434,11 +434,16 @@ def process_table(
     # Deterministic alignment first
     aligned, ok = align_columns_to_schema(df, canonical_cols)
     if ok:
+        aligned.attrs["llm_suspect"] = any(c not in canonical_cols for c in aligned.columns) or any(
+            re.fullmatch(r"(?:unnamed.*|(?:c|col|column)\s*\d+|\d+)", str(c), re.I) for c in df.columns
+        ) or any(_normalise_col(c) not in FINANCIAL_HEADER_VOCAB for c in aligned.columns)
         log(f"Table {table_idx}: deterministic alignment OK ({len(df)} rows).")
         return aligned
 
     log(f"WARNING: Table {table_idx}: column alignment uncertain; source columns retained.")
-    return pad_to_schema(df, canonical_cols)
+    retained = pad_to_schema(df, canonical_cols)
+    retained.attrs["llm_suspect"] = True
+    return retained
 
 
 def _is_repeated_header(row: pd.Series, columns: list[str]) -> bool:
@@ -502,7 +507,7 @@ def _reconcile_page(original: list[dict], recovered: list[dict], columns: list[s
             continue
         if key not in counts and (not comparable or anchors(row) & original_anchors):
             log(f"WARNING: Page {page_no}: conflicting layout/full-page transaction; "
-                f"kept layout values in Statement. Compare Raw sheets: {row}")
+                "kept layout values in Statement. Compare Raw sheets.")
             continue
         extra.append(row)
     if extra:
@@ -530,10 +535,11 @@ def compile_tables(extracted, log: LogFn = _noop_log) -> pd.DataFrame:
         return pd.DataFrame()
     schema_idx, schema = max(candidates, key=lambda c: c[:3])[3:]
     canonical = dedup_columns(extract_canonical_headers(schema))
-    log(f"Schema: {', '.join(canonical)}")
+    log(f"Schema selected: {len(canonical)} columns.")
     if not any(_normalise_col(c) in FINANCIAL_HEADER_VOCAB for c in canonical):
         log("WARNING: No financial header recognized; review column alignment against the raw export.")
     pages = {}
+    suspect_signatures = set()
     for idx, table in enumerate(extracted):
         if getattr(table, "unstructured", False):
             log(f"WARNING: Page {table.page_no}, table {idx + 1}: unaligned source regions retained in Raw sheets; "
@@ -547,6 +553,8 @@ def compile_tables(extracted, log: LogFn = _noop_log) -> pd.DataFrame:
         for _, row in df.iterrows():
             if not _is_repeated_header(row, canonical):
                 views[getattr(table, "recovered", False)].append(row.to_dict())
+                if df.attrs.get("llm_suspect"):
+                    suspect_signatures.add(frozenset((c, str(v)) for c, v in row.items() if pd.notna(v) and str(v)))
     compiled = []
     columns = list(dict.fromkeys(c for views in pages.values() for rows in views.values()
                                 for row in rows for c in row))
@@ -555,15 +563,30 @@ def compile_tables(extracted, log: LogFn = _noop_log) -> pd.DataFrame:
     result = pd.DataFrame(compiled)
     if result.empty:
         return result
+    suspect_flags = [frozenset((c, str(v)) for c, v in row.items() if pd.notna(v) and str(v)) in suspect_signatures
+                     for _, row in result.iterrows()]
     desc = _find_canonical_col(canonical, ["description", "narration", "particulars", "details"])
     if desc:
         joined = []
-        for record in result.to_dict("records"):
+        joined_suspect = []
+        for record, suspect in zip(result.to_dict("records"), suspect_flags):
             occupied = [c for c, v in record.items() if pd.notna(v) and str(v).strip()]
             if occupied == [desc] and joined:
                 prior = joined[-1].get(desc)
                 joined[-1][desc] = ("" if pd.isna(prior) else str(prior)) + "\n" + str(record[desc])
+                joined_suspect[-1] = joined_suspect[-1] or suspect
             else:
                 joined.append(record)
+                joined_suspect.append(suspect)
         result = pd.DataFrame(joined)
-    return result.reset_index(drop=True)
+        suspect_flags = joined_suspect
+    result = result.reset_index(drop=True)
+    result.attrs["llm_suspect_rows"] = [idx for idx, suspect in enumerate(suspect_flags) if suspect]
+    return result
+
+
+def refine_financial_table(deterministic, client, mode, passes, log, progress):
+    """Optional external alignment follows compilation; source evidence stays intact."""
+    from .llm import refine_table
+
+    return refine_table(deterministic, client, mode, passes, log, progress)

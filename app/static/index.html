@@ -65,7 +65,7 @@
   .upload-controls { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 16px; align-items: flex-end; }
   .field { display: flex; flex-direction: column; gap: 4px; }
   .field label { font-size: 12px; font-weight: 600; color: var(--muted); }
-  .field input[type=password], .field input[type=text] {
+  .field input[type=password], .field input[type=text], .field input[type=number], .field select {
     border: 1px solid var(--border); border-radius: 7px; padding: 9px 10px; font-size: 14px;
     min-width: 220px;
   }
@@ -159,6 +159,30 @@
       <p>Additional Paddle layout processing. Turn off for speed and compare raw output. Switching this option between jobs adds model startup time.</p>
     </fieldset>
 
+    <fieldset class="quality-options">
+      <legend>Optional AI cleanup</legend>
+      <div class="upload-controls">
+        <div class="field">
+          <label for="llm-mode">VSLLM cleanup</label>
+          <select id="llm-mode">
+            <option value="off" selected>Off — Paddle and deterministic rules</option>
+            <option value="fast">Fast — chunks with suspect rows</option>
+            <option value="thorough">Thorough — all compiled rows</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="llm-passes">Cleanup passes (1–3)</label>
+          <input type="number" id="llm-passes" value="1" min="1" max="3" step="1" disabled>
+        </div>
+        <div class="field">
+          <label for="llm-api-key">VSLLM API key (this upload only)</label>
+          <input type="password" id="llm-api-key" placeholder="Optional if configured on server" autocomplete="off" disabled>
+        </div>
+      </div>
+      <p>When enabled, extracted table contents are sent to Gemini through https://vsllm.cc/v1. Additional passes increase API use and may incur charges. Raw extraction and deterministic output remain in the workbook for comparison. AI can change or misread financial values; review the result.</p>
+      <label><input type="checkbox" id="llm-consent" disabled> I agree to send this upload's extracted table contents to VSLLM for the selected cleanup and passes.</label>
+    </fieldset>
+
     <div class="upload-controls">
       <div class="field">
         <label for="pdf-password">PDF password (if protected)</label>
@@ -171,7 +195,7 @@
   <!-- ══ results ══ -->
   <div id="job-area"></div>
 
-  <footer>Paddle extraction · No API key required · Verify financial values against the PDF before use.</footer>
+  <footer>Paddle extraction · AI cleanup optional · Verify financial values against the PDF before use.</footer>
 </div>
 
 <script>
@@ -180,6 +204,12 @@
 const $ = (sel) => document.querySelector(sel);
 
 let selectedFiles = [];
+
+$("#llm-mode").addEventListener("change", () => {
+  const disabled = $("#llm-mode").value === "off";
+  ["#llm-passes", "#llm-api-key", "#llm-consent"].forEach(selector => { $(selector).disabled = disabled; });
+  $("#llm-consent").checked = false;
+});
 
 function showBanner(el, text, kind) {
   el.textContent = text;
@@ -229,12 +259,26 @@ function renderFileList() {
 $("#btn-extract").addEventListener("click", async () => {
   const msg = $("#upload-msg");
   msg.style.display = "none";
+  const llmMode = $("#llm-mode").value;
+  const llmPasses = llmMode === "off" ? 1 : Number($("#llm-passes").value);
+  if (llmMode !== "off" && !$("#llm-consent").checked) {
+    showBanner(msg, "Agree to send extracted table contents to VSLLM, or choose Off.", "err");
+    return;
+  }
+  if (!Number.isInteger(llmPasses) || llmPasses < 1 || llmPasses > 3) {
+    showBanner(msg, "Choose between 1 and 3 cleanup passes.", "err");
+    return;
+  }
 
   const fd = new FormData();
   selectedFiles.forEach(f => fd.append("files", f));
   fd.append("password", $("#pdf-password").value);
   fd.append("full_page_recovery", $("#full-page-recovery").checked);
   fd.append("use_layout_deform", $("#layout-deform").checked);
+  fd.append("llm_mode", llmMode);
+  fd.append("llm_passes", llmPasses);
+  fd.append("llm_consent", llmMode !== "off" && $("#llm-consent").checked);
+  if (llmMode !== "off") fd.append("llm_api_key", $("#llm-api-key").value);
 
   $("#btn-extract").disabled = true;
   $("#btn-extract").textContent = "Uploading PDFs…";
@@ -249,6 +293,8 @@ $("#btn-extract").addEventListener("click", async () => {
     selectedFiles = [];
     renderFileList();
     $("#pdf-password").value = "";
+    $("#llm-api-key").value = "";
+    $("#llm-consent").checked = false;
   } catch (e) {
     showBanner(msg, e.message, "err");
   } finally {
@@ -279,7 +325,7 @@ function startPolling(jobId) {
       const job = await r.json();
       card.querySelector(".poll-state").textContent = "";
       const completed = job.files.filter(f => f.status === "done" || f.status === "error").length;
-      card.querySelector(".job-summary").textContent = `${job.status === "queued" ? "Queued behind earlier uploads" : job.status === "running" ? "Processing" : "Finished"} · ${completed}/${job.files.length} files finished · Full-page checks: ${job.options.full_page_recovery ? "every page" : "missing tables only"} · Layout refinement: ${job.options.use_layout_deform ? "on" : "off"}${job.error ? " · " + job.error : ""}`;
+      card.querySelector(".job-summary").textContent = `${job.status === "queued" ? "Queued behind earlier uploads" : job.status === "running" ? "Processing" : "Finished"} · ${completed}/${job.files.length} files finished · Full-page checks: ${job.options.full_page_recovery ? "every page" : "missing tables only"} · Layout refinement: ${job.options.use_layout_deform ? "on" : "off"} · AI cleanup: ${job.options.llm_mode || "off"}${job.options.llm_mode && job.options.llm_mode !== "off" ? " · " + job.options.llm_passes + " pass(es)" : ""}${job.error ? " · " + job.error : ""}`;
       renderFiles(card.querySelector(".job-files"), job, jobId);
       appendLog(card.querySelector("#logbox"), job.log);
       if (job.log.length) logCursor = job.log[job.log.length - 1].i + 1;
@@ -304,7 +350,7 @@ function renderFiles(container, job, jobId) {
     const running = f.status === "running";
     const spin = running ? '<span class="spinner"></span>' : "";
     const p = f.progress || {};
-    const stages = {queued: "Queued", opening: "Opening PDF", loading: "Preparing Paddle / waiting for the shared GPU", extracting: "Extracting tables with Paddle", recovery: "Checking full-page extraction", complete: "Extraction finished", compiling: "Compiling transactions", exporting: "Writing Excel workbook", done: "Workbook ready", error: "Processing stopped"};
+    const stages = {queued: "Queued", opening: "Opening PDF", loading: "Preparing Paddle / waiting for the shared GPU", extracting: "Extracting tables with Paddle", recovery: "Checking full-page extraction", complete: "Extraction finished", compiling: "Compiling transactions", llm: "Optional AI cleanup", exporting: "Writing Excel workbook", done: "Workbook ready", error: "Processing stopped"};
     const meta = [`${f.table_count} structured tables`, `${f.row_count} compiled rows`, `${Math.floor(f.elapsed_seconds)}s elapsed`];
     if (f.raw_view_count) meta.push(`${f.raw_view_count} saved source views`);
     if (p.row_count != null) meta.push(`${p.row_count} raw row observations (views may overlap)`);
@@ -313,10 +359,16 @@ function renderFiles(container, job, jobId) {
     if (p.page_no) pageInfo.push(`Current page ${p.page_no}${p.total_pages ? "/" + p.total_pages : ""}`);
     if (p.total_pages) pageInfo.push(`${p.processed_pages || 0}/${p.total_pages} pages read`);
     if (p.covered_pages != null && p.total_pages) pageInfo.push(`Structured tables on ${p.covered_pages}/${p.total_pages} pages`);
+    const llmInfo = [];
+    if (p.llm_pass != null) llmInfo.push(`AI pass ${p.llm_pass}/${p.llm_passes}`);
+    if (p.llm_chunk != null) llmInfo.push(`Chunk ${p.llm_chunk}/${p.llm_chunks}`);
+    if (p.llm_model) llmInfo.push(`Model: ${p.llm_model}`);
+    if (p.llm_retry_count != null) llmInfo.push(`Retries: ${p.llm_retry_count}`);
     const coverage = p.total_pages && p.processed_pages != null
       ? `<progress class="coverage" max="${Number(p.total_pages)}" value="${Number(p.processed_pages)}" aria-label="PDF pages read"></progress>` : "";
     const progressHtml = `<div class="file-progress">${esc(stages[p.stage] || p.stage || "Queued")}</div>
       <div class="progress-detail">${esc(pageInfo.join(" · "))}</div>${coverage}
+      <div class="progress-detail">${esc(llmInfo.join(" · "))}</div>
       <div class="progress-detail">${esc(p.reason || p.detail || "Waiting for a file worker")}</div>`;
     const actions = [];
     if (f.has_xlsx)
@@ -326,7 +378,7 @@ function renderFiles(container, job, jobId) {
     const warningHtml = f.warnings.length ? `<details class="review-note"${previousWarnings?.open ? " open" : ""}>
       <summary>${f.warnings.length} review note(s) — also saved in the Review sheet</summary>
       <ul>${f.warnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul></details>` : "";
-    const extractionFinished = ["complete", "compiling", "exporting", "done", "error"].includes(p.stage);
+    const extractionFinished = ["complete", "compiling", "llm", "exporting", "done", "error"].includes(p.stage);
     const failedPages = p.failed_pages || [];
     const missingPages = p.missing_pages || [];
     const incompleteHtml = extractionFinished && (failedPages.length || missingPages.length) ? `<div class="fileerr">${failedPages.length ? `Extraction failed on page(s) ${esc(failedPages.join(", "))}. ` : ""}${missingPages.length ? `No structured table on page(s) ${esc(missingPages.join(", "))}. ` : ""}Statement may be incomplete. Check these pages in the PDF for omitted transactions.</div>` : "";

@@ -12,8 +12,8 @@ import gc
 import inspect
 import os
 import re
-import sys
 import threading
+import traceback
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -38,6 +38,20 @@ _inference_lock = threading.Lock()
 
 class PDFPasswordError(Exception):
     """Raised when a PDF is encrypted and the provided password fails."""
+
+
+class PaddleInitializationError(RuntimeError):
+    """The OCR runtime or model failed before document inference began."""
+
+
+def _is_dependency_failure(exc: Exception) -> bool:
+    while exc is not None:
+        if isinstance(exc, ImportError):
+            return True
+        if isinstance(exc, AttributeError) and str(exc) == "'NoneType' object has no attribute 'Tensor'":
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 @dataclass
@@ -75,8 +89,14 @@ def _patch_doc_vlm_fp16() -> None:
     """
     try:
         from paddlex.inference.models.doc_vlm.predictor import DocVLMLocalPredictor
-    except Exception:
-        return
+    except ModuleNotFoundError as exc:
+        if exc.name and exc.name.startswith("paddlex"):
+            return
+        raise
+    except ImportError as exc:
+        if "cannot import name 'DocVLMLocalPredictor'" in str(exc):
+            return
+        raise
     if getattr(DocVLMLocalPredictor, "_fp16_patch_applied", False):
         return
     orig_build = DocVLMLocalPredictor._build
@@ -90,24 +110,18 @@ def _patch_doc_vlm_fp16() -> None:
     DocVLMLocalPredictor._fp16_patch_applied = True
 
 
-def _block_torch_for_modelscope() -> None:
-    """Keep ModelScope from importing a broken/absent torch.
-
-    PaddleX imports modelscope unconditionally. modelscope's logger checks
-    find_spec("torch") and then imports modelscope.utils.torch_utils, which
-    does `import torch.multiprocessing`. On Colab a leftover/broken torch
-    package makes that fail with "No module named 'torch.multiprocessing'"
-    even though PaddleOCR-VL's native backend never uses torch.
-    """
-    sys.modules["torch"] = None
-
-
 def _make_paddlex_init_idempotent() -> None:
     """Guard against PaddleX's one-shot global init raising on re-import."""
     try:
         from paddlex import repo_manager
-    except Exception:
-        return
+    except ModuleNotFoundError as exc:
+        if exc.name and exc.name.startswith("paddlex"):
+            return
+        raise
+    except ImportError as exc:
+        if "cannot import name 'repo_manager'" in str(exc):
+            return
+        raise
     if getattr(repo_manager, "_idempotent_init_patched", False):
         return
     orig_initialize = repo_manager.initialize
@@ -134,7 +148,10 @@ def _get_pipeline(use_layout_deform: bool = True):
             _pipeline = None
             gc.collect()
         if _pipeline is None:
-            _block_torch_for_modelscope()
+            import paddle
+
+            if not hasattr(paddle, "Tensor"):
+                raise ImportError("The installed Paddle runtime does not expose paddle.Tensor.")
             _make_paddlex_init_idempotent()
             _patch_doc_vlm_fp16()
             from paddleocr import PaddleOCRVL
@@ -396,7 +413,7 @@ def extract_tables(path: Path, log=print, *, full_page_recovery: bool = True,
     recovery_attempts = 0
     page_count = _pdf_page_count(path)
 
-    def emit(stage, page_no=None, reason=""):
+    def emit(stage, page_no=None, reason="", **details):
         structured = [table for table in tables if not table.unstructured]
         event = {
             "stage": stage, "page_no": page_no, "total_pages": page_count,
@@ -405,6 +422,7 @@ def extract_tables(path: Path, log=print, *, full_page_recovery: bool = True,
             "recovery_attempts": recovery_attempts, "reason": reason,
             "missing_pages": sorted(set(range(1, page_count + 1)) - covered_pages) if page_count is not None and stage == "complete" else [],
             "failed_pages": sorted(failed_pages),
+            **details,
         }
         if progress is not None:
             progress(event)
@@ -442,7 +460,15 @@ def extract_tables(path: Path, log=print, *, full_page_recovery: bool = True,
             f"layout deformation {'on' if use_layout_deform else 'off'}, "
             f"full-page comparison {'all pages' if full_page_recovery else 'missing tables only'}.")
         emit("loading", reason="loading shared Paddle model")
-        pipeline = _get_pipeline(use_layout_deform=use_layout_deform)
+        try:
+            pipeline = _get_pipeline(use_layout_deform=use_layout_deform)
+        except Exception as exc:
+            message = (f"Paddle dependency/model initialization failed before page inference "
+                       f"({type(exc).__name__}: {exc}). No page inference has run.")
+            traceback.print_exc()
+            log(f"ERROR: {path.name}: {message}\n{traceback.format_exc()}")
+            emit("error", reason=message, error_origin="model_initialization")
+            raise PaddleInitializationError(message) from exc
         log(f"{path.name}: shared Paddle model ready; starting PDF coverage checks.")
         native_text = {}
         if path.is_file():
@@ -464,6 +490,13 @@ def extract_tables(path: Path, log=print, *, full_page_recovery: bool = True,
                 if len(pending) >= workers:
                     collect(pending.popleft())
         except Exception as exc:
+            log(f"ERROR: {path.name}: layout/OCR failure traceback:\n{traceback.format_exc()}")
+            if not seen_pages and _is_dependency_failure(exc):
+                message = (f"Paddle dependency/model startup failed before any page result "
+                           f"({type(exc).__name__}: {exc}); repair the runtime dependency shown in the traceback before retrying.")
+                traceback.print_exc()
+                emit("error", reason=message, error_origin="model_initialization")
+                raise PaddleInitializationError(message) from exc
             log(f"WARNING: {path.name}: layout/OCR interrupted after {len(seen_pages)} page result(s) ({exc}); "
                 "retaining completed pages and retrying uncovered pages.")
         while pending:
@@ -496,6 +529,7 @@ def extract_tables(path: Path, log=print, *, full_page_recovery: bool = True,
                         "review source page and retained text.")
             except Exception as exc:
                 failed_pages.add(page_no)
+                log(f"ERROR: {path.name}: {page_label(page_no)} recovery traceback:\n{traceback.format_exc()}")
                 log(f"WARNING: {path.name}: {page_label(page_no)}: full-page recovery failed "
                     f"({exc}); review source page.")
             processed_pages.add(page_no)

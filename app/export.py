@@ -9,7 +9,7 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 
 
-def to_xlsx(df: pd.DataFrame, out_path: Path | str, raw_tables=None, warnings=()) -> Path:
+def to_xlsx(df: pd.DataFrame, out_path: Path | str, raw_tables=None, warnings=(), deterministic=None) -> Path:
     """Write df to xlsx with light formatting: bold header, frozen top row,
     roughly auto-sized columns (capped)."""
     out_path = Path(out_path)
@@ -18,6 +18,9 @@ def to_xlsx(df: pd.DataFrame, out_path: Path | str, raw_tables=None, warnings=()
     with pd.ExcelWriter(out_path, engine="openpyxl") as writer:
         df.to_excel(writer, index=False, sheet_name="Statement")
         frames = {"Statement": df}
+        if deterministic is not None:
+            deterministic.to_excel(writer, index=False, sheet_name="Deterministic")
+            frames["Deterministic"] = deterministic
         sources = []
         for idx, table in enumerate(raw_tables or [], start=1):
             name = f"Raw_{idx}"

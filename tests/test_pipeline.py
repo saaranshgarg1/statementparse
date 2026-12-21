@@ -166,6 +166,18 @@ def test_pad_to_schema():
     assert pd.isna(padded.loc[0, "B"])
 
 
+def test_fast_marks_unmatched_sparse_rows_without_changing_deterministic_values():
+    from app.pdfparse import ExtractedTable
+    source = pd.DataFrame([["01/01/2024", "Salary", "100.00", "900.00"]],
+                          columns=["Date", "Description", "Amount", "Balance"])
+    sparse = pd.DataFrame([["02/01/2024", "850.00", "50.00"]],
+                          columns=["Date", "Balance", "Unknown"])
+    result = compile_tables([ExtractedTable(1, source), ExtractedTable(2, sparse)])
+    assert result.attrs["llm_suspect_rows"] == [1]
+    assert result.loc[1, "Unknown"] == "50.00"
+    assert pd.isna(result.loc[1, "Amount"])
+
+
 def test_alias_alignment_never_overwrites_credit_with_debit():
     df = pd.DataFrame([['900.00', '01/01/2024', '20.00', 'x', '100.00']],
                       columns=['Closing Bal', 'Txn Date', 'Deposit Amt', 'Narration', 'Withdrawal Amt'])

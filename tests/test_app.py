@@ -86,7 +86,8 @@ def test_no_global_job_listing_or_unknown_job_data(server, monkeypatch):
         assert exc.value.status_code == 404
 
 
-def test_job_identifiers_are_unique_full_random_uuid_links(tmp_path):
+def test_job_identifiers_are_unique_full_random_uuid_links(tmp_path, monkeypatch):
+    monkeypatch.setenv("VSLLM_API_KEY", "owner-private-key")
     manager = JobManager.__new__(JobManager)
     manager._jobs_lock = threading.Lock()
     manager._jobs = {}
@@ -98,6 +99,7 @@ def test_job_identifiers_are_unique_full_random_uuid_links(tmp_path):
     assert re.fullmatch(r"[0-9a-f]{32}", first.id)
     assert manager.get_job(first.id) is first
     assert manager.get_job(second.id) is second
+    assert first.llm_mode == "off" and first.llm_api_key is None
 
 
 def test_no_tables_is_a_failed_file(monkeypatch, tmp_path):
@@ -132,7 +134,7 @@ def test_raw_export_survives_empty_compilation(monkeypatch, tmp_path):
 
 def test_all_failed_batch_reports_failure_and_clears_password(monkeypatch, tmp_path):
     manager = JobManager.__new__(JobManager)
-    job = Job("test", [tmp_path / "bad.pdf"], ["bad.pdf"], "temporary-password")
+    job = Job("test", [tmp_path / "bad.pdf"], ["bad.pdf"], "temporary-password", llm_api_key="private-key")
     job.files = [FileResult("bad.pdf")]
 
     def fail(job, idx, path, result):
@@ -144,6 +146,7 @@ def test_all_failed_batch_reports_failure_and_clears_password(monkeypatch, tmp_p
     assert job.status == "error"
     assert job.error == "1 of 1 file(s) failed."
     assert job.password is None
+    assert job.llm_api_key is None
 
 
 def test_parser_warnings_reach_log_result_and_workbook(monkeypatch, tmp_path):
@@ -191,8 +194,51 @@ def test_quality_options_and_real_progress_reach_file_status(monkeypatch, tmp_pa
     monkeypatch.setattr(server.manager, "get_job", lambda job_id: job)
     status = server.job_status("test")
     file_status = status["files"][0]
-    assert status["options"] == {"full_page_recovery": False, "use_layout_deform": False}
+    assert status["options"] == {"full_page_recovery": False, "use_layout_deform": False,
+                                  "llm_mode": "off", "llm_passes": 1}
     assert file_status["progress"]["stage"] == "done"
     assert file_status["progress"]["missing_pages"] == [3]
     assert file_status["needs_review"] is True
     assert file_status["elapsed_seconds"] >= 0
+
+
+def test_external_processing_requires_consent_before_saving_files(server, tmp_path):
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.create_job(files=[UploadFile(filename="input.pdf", file=BytesIO(b"pdf"))],
+                                     password="", full_page_recovery=True, use_layout_deform=True,
+                                     llm_mode="fast", llm_consent=False))
+    assert exc.value.status_code == 400
+    assert not (tmp_path / "uploads").exists()
+
+
+def test_llm_key_is_not_exposed_in_job_status(server, monkeypatch):
+    job = Job("test", [], [], None, llm_mode="fast", llm_api_key="private-key")
+    monkeypatch.setattr(server.manager, "get_job", lambda job_id: job)
+    assert "private-key" not in repr(job)
+    assert "private-key" not in repr(server.job_status("test"))
+
+
+def test_export_preserves_deterministic_baseline(tmp_path):
+    original = pd.DataFrame({"Description": [""], "Unnamed": ["Narration"]})
+    refined = pd.DataFrame({"Description": ["Narration"], "Unnamed": [""]})
+    output = to_xlsx(refined, tmp_path / "review.xlsx", deterministic=original)
+    workbook = load_workbook(output)
+    assert workbook["Statement"]["A2"].value == "Narration"
+    assert workbook["Deterministic"]["B2"].value == "Narration"
+
+
+def test_missing_optional_key_keeps_deterministic_export(monkeypatch, tmp_path):
+    manager = JobManager.__new__(JobManager)
+    manager.workdir = tmp_path
+    job = Job("test", [tmp_path / "input.pdf"], ["input.pdf"], None, llm_mode="thorough")
+    result = FileResult("input.pdf")
+    frame = pd.DataFrame({"Date": ["01/01/2024"], "Amount": ["10.00"]})
+    monkeypatch.setattr("app.jobs.pdfparse.is_encrypted", lambda path: False)
+    monkeypatch.setattr("app.jobs.pdfparse.extract_tables", lambda *args, **kwargs: [ExtractedTable(1, frame)])
+    monkeypatch.setattr("app.jobs.compile_tables", lambda *args, **kwargs: frame)
+    manager._process_file(job, 0, job.file_paths[0], result)
+    assert result.status == "done"
+    assert any("no VSLLM key" in warning for warning in result.warnings)
+    workbook = load_workbook(result.xlsx_path)
+    assert workbook["Statement"]["B2"].value == "10.00"
+    assert workbook["Deterministic"]["B2"].value == "10.00"

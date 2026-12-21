@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 PROJECT = Path(__file__).resolve().parent
@@ -24,6 +25,27 @@ def stop(process):
             process.wait()
 
 
+def read_secret(name):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        from google.colab import userdata
+        try:
+            value = (userdata.get(name) or "").strip()
+        except Exception:
+            pass
+    return value
+
+
+def stream_log(process, offset):
+    while True:
+        text = LOG.read_text()
+        print(text[offset:], end="", flush=True)
+        offset = len(text)
+        if process.poll() is not None:
+            break
+        time.sleep(1)
+
+
 def serve():
     from pyngrok import ngrok
     from pyngrok.conf import PyngrokConfig
@@ -34,6 +56,7 @@ def serve():
     token = os.environ.pop("STATEMENTPARSE_NGROK_AUTHTOKEN")
     os.environ.pop("NGROK_AUTHTOKEN", None)
     os.environ.pop("STATEMENTPARSE_ACCESS_TOKEN", None)
+    api_key = os.environ.pop("VSLLM_API_KEY", "")
     config = PyngrokConfig(auth_token=token)
     del token
 
@@ -44,10 +67,15 @@ def serve():
     app = None
     try:
         print("Starting StatementParse on 127.0.0.1:8000", flush=True)
+        app_environment = dict(os.environ, STATEMENTPARSE_PAGE_WORKERS="2")
+        if api_key:
+            app_environment["VSLLM_API_KEY"] = api_key
+        del api_key
         app = subprocess.Popen(
             [sys.executable, "run.py", "--host", "127.0.0.1", "--port", "8000", "--no-browser"],
-            cwd=PROJECT, env=dict(os.environ, STATEMENTPARSE_PAGE_WORKERS="2"),
+            cwd=PROJECT, env=app_environment,
         )
+        del app_environment
         for _ in range(60):
             if app.poll() is not None:
                 raise RuntimeError("App exited during startup; see the log above.")
@@ -84,8 +112,10 @@ def serve():
 
 
 def launch():
-    global statementparse_process
+    global statementparse_process, statementparse_log_thread
     stop(globals().get("statementparse_process"))
+    if "statementparse_log_thread" in globals():
+        statementparse_log_thread.join(timeout=3)
     URL.unlink(missing_ok=True)
     print("Installing into an isolated Python 3.12 environment; Colab packages stay untouched.", flush=True)
     uv = [sys.executable, "-m", "uv"]
@@ -94,19 +124,17 @@ def launch():
     subprocess.run(uv + ["pip", "install", "--python", python,
                         "--index-strategy", "unsafe-best-match",
                         "-r", str(PROJECT / "requirements-colab.txt")], check=True)
-    token = os.environ.get("NGROK_AUTHTOKEN", "").strip()
-    if not token:
-        from google.colab import userdata
-        try:
-            token = (userdata.get("NGROK_AUTHTOKEN") or "").strip()
-        except Exception:
-            pass
+    token = read_secret("NGROK_AUTHTOKEN")
     if not token:
         from getpass import getpass
         token = getpass("NGROK_AUTHTOKEN: ").strip()
     if not token:
         raise ValueError("An ngrok authtoken is required.")
     environment = dict(os.environ, STATEMENTPARSE_NGROK_AUTHTOKEN=token)
+    api_key = read_secret("VSLLM_API_KEY")
+    if api_key:
+        environment["VSLLM_API_KEY"] = api_key
+    del api_key
     environment.pop("NGROK_AUTHTOKEN", None)
     environment.pop("STATEMENTPARSE_ACCESS_TOKEN", None)
     environment.pop("PYTHONPATH", None)
@@ -128,6 +156,10 @@ def launch():
                 raise RuntimeError("Launch failed; diagnostics are shown above.")
             if URL.exists():
                 print("\nOpen StatementParse:", URL.read_text())
+                statementparse_log_thread = threading.Thread(
+                    target=stream_log, args=(statementparse_process, offset), daemon=True,
+                )
+                statementparse_log_thread.start()
                 return
             time.sleep(1)
         raise RuntimeError("Launch timed out; see /content/statementparse.log.")

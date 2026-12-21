@@ -7,6 +7,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -71,9 +72,17 @@ async def create_job(
     password: str = Form(default=""),
     full_page_recovery: bool = Form(default=True),
     use_layout_deform: bool = Form(default=True),
+    llm_mode: Annotated[str, Form()] = "off",
+    llm_passes: Annotated[int, Form(ge=1, le=3)] = 1,
+    llm_api_key: Annotated[str, Form()] = "",
+    llm_consent: Annotated[bool, Form()] = False,
 ):
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
+    if llm_mode not in ("off", "fast", "thorough") or not 1 <= llm_passes <= 3:
+        raise HTTPException(status_code=400, detail="Choose Off, Fast or Thorough and 1–3 LLM passes.")
+    if llm_mode != "off" and not llm_consent:
+        raise HTTPException(status_code=400, detail="External table processing requires explicit consent.")
 
     for f in files:
         if not f.filename or not f.filename.lower().endswith(".pdf"):
@@ -112,6 +121,8 @@ async def create_job(
         password=password or None,
         full_page_recovery=full_page_recovery,
         use_layout_deform=use_layout_deform,
+        llm_mode=llm_mode, llm_passes=llm_passes, llm_api_key=llm_api_key,
+        llm_consent=llm_consent,
     )
     return {"job_id": job.id}
 
@@ -146,7 +157,8 @@ def job_status(job_id: str, since: int = 0):
             "job_id": job.id,
             "status": job.status,
             "options": {"full_page_recovery": job.full_page_recovery,
-                        "use_layout_deform": job.use_layout_deform},
+                        "use_layout_deform": job.use_layout_deform,
+                        "llm_mode": job.llm_mode, "llm_passes": job.llm_passes},
             "error": job.error,
             "files": files,
             "log": log_lines,
