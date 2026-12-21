@@ -7,12 +7,19 @@ It handles digital and scanned PDFs directly (no separate OCR toggle).
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 
 import pandas as pd
+
+# PaddleX eagerly initializes its global repo context on import and raises
+# "PDX has already been initialized" if that import runs twice (e.g. after a
+# reload or a second install). Disable eager init; inference does not need it.
+os.environ.setdefault("PADDLE_PDX_EAGER_INIT", "False")
 
 PIPELINE_VERSION = "v1.8"
 
@@ -72,6 +79,37 @@ def _patch_doc_vlm_fp16() -> None:
     DocVLMLocalPredictor._fp16_patch_applied = True
 
 
+def _block_torch_for_modelscope() -> None:
+    """Keep ModelScope from importing a broken/absent torch.
+
+    PaddleX imports modelscope unconditionally. modelscope's logger checks
+    find_spec("torch") and then imports modelscope.utils.torch_utils, which
+    does `import torch.multiprocessing`. On Colab a leftover/broken torch
+    package makes that fail with "No module named 'torch.multiprocessing'"
+    even though PaddleOCR-VL's native backend never uses torch.
+    """
+    sys.modules["torch"] = None
+
+
+def _make_paddlex_init_idempotent() -> None:
+    """Guard against PaddleX's one-shot global init raising on re-import."""
+    try:
+        from paddlex import repo_manager
+    except Exception:
+        return
+    if getattr(repo_manager, "_idempotent_init_patched", False):
+        return
+    orig_initialize = repo_manager.initialize
+
+    def _initialize(repo_names=None):
+        if repo_manager.is_initialized():
+            return
+        return orig_initialize(repo_names)
+
+    repo_manager.initialize = _initialize
+    repo_manager._idempotent_init_patched = True
+
+
 def _get_pipeline():
     """Build (once) the PaddleOCR-VL pipeline.
 
@@ -81,6 +119,8 @@ def _get_pipeline():
     global _pipeline
     with _pipeline_lock:
         if _pipeline is None:
+            _block_torch_for_modelscope()
+            _make_paddlex_init_idempotent()
             _patch_doc_vlm_fp16()
             from paddleocr import PaddleOCRVL
 
